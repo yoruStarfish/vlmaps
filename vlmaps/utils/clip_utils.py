@@ -131,6 +131,8 @@ def get_imgs_feats_batch(raw_imgs, preprocess, clip_model, clip_feat_dim, batch_
 
 
 def get_text_feats(in_text, clip_model, clip_feat_dim, batch_size=64):
+    device = next(clip_model.parameters()).device
+    text_tokens = clip.tokenize(in_text).to(device)
     if torch.cuda.is_available():
         text_tokens = clip.tokenize(in_text).cuda()
     elif torch.backends.mps.is_available():
