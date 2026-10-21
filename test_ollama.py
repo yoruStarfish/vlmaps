@@ -7,6 +7,11 @@ client = OpenAI(
     api_key='ollama', # Ollama 其實不需要金鑰，但 OpenAI 套件規定這裡不能是空的，所以隨便填
 )
 
+# client = OpenAI(
+#     base_url="http://ollama:11434/v1", #Docker 會透過同一個 Network 的 DNS 將 ollama 解析為 Ollama Container 的 IP。
+#     api_key="ollama",
+# )
+
 print("正在呼叫本地 LLM，請稍候...")
 
 # 2. 發送測試對話

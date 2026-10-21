@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from setuptools import setup
+from setuptools import find_namespace_packages, setup
 
 description = ["Visual Language Maps for Robot Navigation"]
 
@@ -14,7 +14,7 @@ version = "0.0"
 setup(
     name="vlmaps",
     version=version,
-    packages=["vlmaps"],
+    packages=find_namespace_packages(include=["vlmaps", "vlmaps.*"]),
     python_requires=">=3.8",
     author="Chenguang Huang",
     description=description,
