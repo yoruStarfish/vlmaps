@@ -213,7 +213,9 @@ class TracerLangRobot:
         return result
 
     def move_to(self, pos: Tuple[float, float], face_pos=None):
-        if pos is None:
+        if (pos is None or len(pos) != 2
+                or any(value is None for value in pos)
+                or not np.all(np.isfinite(np.asarray(pos, dtype=float)))):
             raise RuntimeError("找不到目標座標；中止指令。")
         goal = self._make_goal(pos, face_pos)
         print(f"導航至 ({goal.pose.position.x:.2f}, "
@@ -447,115 +449,153 @@ class TracerLangRobot:
                     publisher.publish(Twist())
                     time.sleep(0.02)
 
-    def _drive_straight_to_between_target(self, target_x, target_y):
-        """Drive straight toward B after Nav2 has stopped at entry A.
 
-        The required distance is frozen before motion. During motion only odom
-        is used, so an AMCL map->odom update gap cannot interrupt this segment.
-        Commands enter upstream of CollisionMonitor at /cmd_vel_filtered.
+    def _drive_straight_to_between_target(self, target_x, target_y):
+        """Drive straight toward B after Nav2 reaches A.
+
+        Assumptions:
+        - Nav2 navigation has finished.
+        - The robot has already been aligned toward B.
+        - No heading adjustment is performed here.
+        - Map pose is used once to determine travel distance.
+        - Odom is used to monitor forward movement.
         """
+        import time
         import math
         import rclpy
         from geometry_msgs.msg import Twist
 
+        # 1. Confirm Nav2 is no longer navigating
         if self.navigator is None or not self.navigator.isTaskComplete():
             raise RuntimeError("Nav2 尚未完成，禁止開始走道直行。")
-        if not all(math.isfinite(v) for v in (
-                target_x, target_y, self.fixed_corridor_speed_mps,
-                self.fixed_corridor_goal_tolerance_m)):
-            raise ValueError("走道直行參數無效。")
-        if self.fixed_corridor_speed_mps <= 0 or self.fixed_corridor_goal_tolerance_m <= 0:
-            raise ValueError("走道速度與到點容差必須大於零。")
 
-        publisher = self.navigator.create_publisher(Twist, '/cmd_vel_filtered', 10)
+        speed = self.fixed_corridor_speed_mps
+        tolerance = self.fixed_corridor_goal_tolerance_m
+
+        if not all(math.isfinite(v) for v in (
+            target_x, target_y, speed, tolerance
+        )):
+            raise ValueError("走道直行參數無效。")
+
+        if speed <= 0 or tolerance <= 0:
+            raise ValueError("速度與到點容差必須大於零。")
+
+        publisher = self.navigator.create_publisher(
+            Twist, '/cmd_vel_filtered', 10
+        )
+
         try:
-            # Stop first, then evaluate heading.  Ver21 showed that checking
-            # before this settling interval can consume a still-queued TF from
-            # while Nav2 was rotating and reject an already-correct heading.
-            print("固定走道模式: 零速等待 1 秒，更新 A 點實際姿態。", flush=True)
-            ready_at = time.monotonic()+1.0
+            # 2. Stop briefly before starting
+            print("固定走道模式：準備直行至 B。", flush=True)
+
+            ready_at = time.monotonic() + 1.0
+
             while rclpy.ok() and time.monotonic() < ready_at:
                 publisher.publish(Twist())
-                rclpy.spin_once(self.localization_node, timeout_sec=0.01)
+                rclpy.spin_once(
+                    self.localization_node,
+                    timeout_sec=0.01
+                )
                 time.sleep(0.04)
 
-            # Read map pose only once after the robot and TF stream settle.
-            # A rotating robot needs a much stricter age limit than the
-            # general 2-second pose guard used by other operations.
-            yaw = self._refresh_rotation_pose(max_tf_age_s=0.3)
+            # 3. Get current map position once
+            self._refresh_rotation_pose(max_tf_age_s=0.3)
+
             position = self.current_world_pose.pose.position
-            dx, dy = target_x-position.x, target_y-position.y
+
+            dx = target_x - position.x
+            dy = target_y - position.y
+
             remaining = math.hypot(dx, dy)
-            if remaining <= self.fixed_corridor_goal_tolerance_m:
+
+            target_travel = max(0.0, remaining - tolerance)
+
+            print(
+                f"走道直行：距離 B = {remaining:.2f} m，"
+                f"預計前進 = {target_travel:.2f} m",
+                flush=True
+            )
+
+            if target_travel == 0:
                 return TaskResult.SUCCEEDED
-            expected_yaw = math.atan2(dy, dx)
-            yaw_error = math.atan2(
-                math.sin(expected_yaw-yaw), math.cos(expected_yaw-yaw))
-            print(f"走道直行前檢查: 剩餘={remaining:.2f}m，"
-                  f"角度誤差={math.degrees(yaw_error):.1f}°", flush=True)
-            if abs(yaw_error) > math.radians(30.0):
-                raise RuntimeError(
-                    f"到達 A 後朝向異常（角度誤差 "
-                    f"{math.degrees(yaw_error):.1f}°），不自動旋轉或直行。")
-            if abs(yaw_error) > math.radians(3.0):
-                print("固定走道模式: 先用 odom 閉迴路對準 B。", flush=True)
-                self._rotate_by_odom_delta(
-                    yaw_error, publisher, timeout_s=5.0,
-                    angular_speed=0.6, yaw_tolerance_deg=3.0)
 
-                # Odom confirms the commanded turn; independently verify the
-                # map-frame bearing before allowing open-loop forward motion.
-                yaw = self._refresh_rotation_pose(max_tf_age_s=0.3)
-                position = self.current_world_pose.pose.position
-                dx, dy = target_x-position.x, target_y-position.y
-                remaining = math.hypot(dx, dy)
-                if remaining <= self.fixed_corridor_goal_tolerance_m:
-                    return TaskResult.SUCCEEDED
-                expected_yaw = math.atan2(dy, dx)
-                yaw_error = math.atan2(
-                    math.sin(expected_yaw-yaw),
-                    math.cos(expected_yaw-yaw))
-                print(f"走道對準後驗證: 剩餘={remaining:.2f}m，"
-                      f"角度誤差={math.degrees(yaw_error):.1f}°", flush=True)
-                if abs(yaw_error) > math.radians(5.0):
-                    raise RuntimeError(
-                        "odom 旋轉完成，但 map 朝向仍未對準 B（角度誤差 "
-                        f"{math.degrees(yaw_error):.1f}°）；不執行直行。")
-
-            target_travel = max(
-                0.0, remaining-self.fixed_corridor_goal_tolerance_m)
+            # 4. Record odometry before movement
             start_x, start_y, start_yaw = self._odom_pose()
-            deadline = time.monotonic()+max(
-                5.0, 2.0*target_travel/self.fixed_corridor_speed_mps+3.0)
-            best_travel = 0.0
-            last_progress = time.monotonic()
+
+            start_time = time.monotonic()
+
+            timeout = max(
+                5.0,
+                2.0 * target_travel / speed + 3.0
+            )
+
+            best_progress = 0.0
+            last_progress = start_time
             next_log = 0.0
+
+            # 5. Move forward using cmd_vel
             while rclpy.ok():
                 now = time.monotonic()
-                if now >= deadline:
-                    raise RuntimeError("走道直行逾時；已停止。")
+
+                if now - start_time >= timeout:
+                    raise RuntimeError("走道直行逾時，已停止。")
+
                 x, y, odom_yaw = self._odom_pose()
-                travel = math.hypot(x-start_x, y-start_y)
+
+                dx_odom = x - start_x
+                dy_odom = y - start_y
+
+                # Forward displacement along initial heading
+                travel = (
+                    dx_odom * math.cos(start_yaw)
+                    + dy_odom * math.sin(start_yaw)
+                )
+
+                # Monitor heading deviation
                 heading_change = math.atan2(
-                    math.sin(odom_yaw-start_yaw), math.cos(odom_yaw-start_yaw))
+                    math.sin(odom_yaw - start_yaw),
+                    math.cos(odom_yaw - start_yaw)
+                )
+
                 if abs(heading_change) > math.radians(15.0):
-                    raise RuntimeError("走道直行偏轉超過 15°；已停止。")
+                    raise RuntimeError(
+                        "走道直行偏轉超過 15°，已停止。"
+                    )
+
+                # Target distance reached
                 if travel >= target_travel:
+                    print("走道直行完成。", flush=True)
                     return TaskResult.SUCCEEDED
-                if travel >= best_travel+0.01:
-                    best_travel, last_progress = travel, now
-                elif now-last_progress >= 3.0:
-                    raise RuntimeError("走道直行 3 秒沒有進展；已停止。")
+
+                # Detect stalled movement
+                if travel >= best_progress + 0.01:
+                    best_progress = travel
+                    last_progress = now
+
+                elif now - last_progress >= 3.0:
+                    raise RuntimeError(
+                        "走道直行 3 秒沒有進展，已停止。"
+                    )
+
+                # Publish forward velocity
                 command = Twist()
-                command.linear.x = self.fixed_corridor_speed_mps
+                command.linear.x = speed
                 publisher.publish(command)
+
                 if now >= next_log:
-                    print(f"走道直行: {travel:.2f}/{target_travel:.2f}m，"
-                          f"vx={command.linear.x:.2f}m/s", flush=True)
-                    next_log = now+0.5
+                    print(
+                        f"走道直行：{travel:.2f}/{target_travel:.2f} m，"
+                        f"vx={speed:.2f} m/s",
+                        flush=True
+                    )
+                    next_log = now + 0.5
+
                 time.sleep(0.05)
-            raise RuntimeError("ROS 已停止；走道直行中止。")
+
+            raise RuntimeError("ROS 已停止，直行中止。")
+
         finally:
+            # Always stop the robot
             try:
                 if rclpy.ok():
                     for _ in range(5):
@@ -564,34 +604,98 @@ class TracerLangRobot:
             finally:
                 self.navigator.destroy_publisher(publisher)
 
-    def _move_between_via_fixed_entry(self, name_a, name_b):
-        """Use Nav2 to reach fixed A, then drive straight from A toward B."""
-        import math
-        entry = np.asarray(self.fixed_corridor_entry_map, dtype=float).reshape(-1)
-        if len(entry) != 2 or not np.all(np.isfinite(entry)):
-            raise ValueError("fixed_corridor_entry_map 必須是 map 座標 (x, y)。")
 
-        # get_pos() selects the nearest detected instance relative to the
-        # current robot grid position.  Refresh it before looking up either
-        # object; otherwise curr_pos_on_map is still None on the first action.
+
+    def _move_between_via_fixed_entry(self, name_a, name_b):
+        """Navigate to A, rotate toward B, then drive straight to B."""
+        import math
+        import numpy as np
+
+        entry = np.asarray(
+            self.fixed_corridor_entry_map, dtype=float
+        ).reshape(-1)
+
+        if len(entry) != 2 or not np.all(np.isfinite(entry)):
+            raise ValueError(
+                "fixed_corridor_entry_map 必須是 map 座標 (x, y)。"
+            )
+
         self._set_nav_curr_pose()
-        object_a = np.asarray(self.get_pos(name_a), dtype=float).reshape(2)
-        object_b = np.asarray(self.get_pos(name_b), dtype=float).reshape(2)
-        midpoint = (object_a+object_b)/2.0
+
+        object_a = np.asarray(
+            self.get_pos(name_a), dtype=float
+        ).reshape(2)
+
+        object_b = np.asarray(
+            self.get_pos(name_b), dtype=float
+        ).reshape(2)
+
+        midpoint = (object_a + object_b) / 2.0
         target_x, target_y = self._grid_to_world(midpoint)
-        dx, dy = target_x-entry[0], target_y-entry[1]
-        if (not all(math.isfinite(v) for v in (target_x, target_y, dx, dy))
-                or math.hypot(dx, dy) < 0.2):
-            raise RuntimeError("A 與兩物件中心 B 無法形成有效直行路段。")
+
+        # 使用原本固定 A -> B 的角度計算
+        dx = target_x - entry[0]
+        dy = target_y - entry[1]
+
+        if (
+            not all(math.isfinite(v) for v in (
+                target_x, target_y, dx, dy
+            ))
+            or math.hypot(dx, dy) < 0.2
+        ):
+            raise RuntimeError(
+                "A 與兩物件中心 B 無法形成有效直行路段。"
+            )
+
         entry_yaw = math.atan2(dy, dx)
-        entry_goal = self._make_world_goal(entry[0], entry[1], entry_yaw)
-        print(f"固定走道模式: Nav2 前往 A=({entry[0]:.2f}, {entry[1]:.2f})m，"
-              f"面向 B=({target_x:.2f}, {target_y:.2f})m", flush=True)
+
+        entry_goal = self._make_world_goal(
+            entry[0],
+            entry[1],
+            entry_yaw
+        )
+
+        print(
+            f"固定走道模式: Nav2 前往 "
+            f"A=({entry[0]:.2f}, {entry[1]:.2f})m，"
+            f"面向 B=({target_x:.2f}, {target_y:.2f})m，"
+            f"目標角度={math.degrees(entry_yaw):.1f}°",
+            flush=True
+        )
+
+        # 1. Nav2 導航到 A
         self._navigate_and_wait(entry_goal)
-        print("固定走道模式: 已到 A，改用低速直行前往 B。", flush=True)
-        result = self._drive_straight_to_between_target(target_x, target_y)
+
+        # 2. 使用原本 A -> B 的角度旋轉
+        print(
+            f"固定走道模式: 已抵達 A，"
+            f"開始對準 B，目標角度="
+            f"{math.degrees(entry_yaw):.1f}°",
+            flush=True
+        )
+
+        self._rotate_to_yaw(
+            target_yaw=entry_yaw,
+            timeout_s=30.0,
+            max_wz=0.6,
+            yaw_tolerance_deg=3.0
+        )
+
+        # 3. 對準後直行
+        print(
+            "固定走道模式: 已對準 B，開始低速直行。",
+            flush=True
+        )
+
+        result = self._drive_straight_to_between_target(
+            target_x,
+            target_y
+        )
+
         self._set_nav_curr_pose()
+
         return result
+
 
     def turn(self, angle_deg: float):
         """Turn by the shortest equivalent relative angle using cmd_vel."""
@@ -653,15 +757,217 @@ class TracerLangRobot:
         self.face(name)
         self.turn(90)
 
-    def move_to_left(self, name: str):
+    def _move_to_object_side(self, name: str, side: str,
+                             clearance_m=None, search_distance_m=0.60,
+                             longitudinal_search_m=0.30,
+                             max_path_checks=12):
+        """Navigate to a collision-checked point on one side of an object.
+
+        Left and right are defined from the robot's position while looking at
+        the selected object.  The goal yaw intentionally remains zero to keep
+        the same behavior as the previous move_to_left()/move_to_right().
+        """
+        import math
+
+        side = side.strip().casefold()
+        if side not in ("left", "right"):
+            raise ValueError("side 必須是 left 或 right。")
+        clearance = (self.between_clearance_m if clearance_m is None
+                     else clearance_m)
+        values = (clearance, search_distance_m, longitudinal_search_m)
+        if (not all(math.isfinite(value) for value in values)
+                or clearance < 0 or search_distance_m < 0
+                or longitudinal_search_m < 0
+                or not isinstance(max_path_checks, int)
+                or max_path_checks <= 0):
+            raise ValueError("左右停靠搜尋參數無效。")
+
         self._set_nav_curr_pose()
-        pos = self.map.get_left_pos(self.curr_pos_on_map, self.curr_ang_deg_on_map, name)
-        self.move_to(pos)
+        curr = np.asarray(self.curr_pos_on_map, dtype=float).reshape(2)
+        contours, centers, bbox_list = self.map.get_pos(name)
+        if not centers:
+            raise RuntimeError(f"找不到物件 {name}；中止指令。")
+
+        ids = self.map.filter_small_objects(bbox_list)
+        if ids:
+            centers = [centers[index] for index in ids]
+            bbox_list = [bbox_list[index] for index in ids]
+
+        # curr_ang_deg_on_map is a ROS yaw: +X is zero and CCW is positive.
+        # Compute the object bearing in that same frame instead of using the
+        # legacy VLMaps angle convention.
+        current_yaw = math.radians(self.curr_ang_deg_on_map)
+        front = []
+        for index, center in enumerate(centers):
+            row, col = np.asarray(center, dtype=float).reshape(2)
+            bearing = math.atan2(curr[0]-row, col-curr[1])
+            error = math.atan2(math.sin(bearing-current_yaw),
+                               math.cos(bearing-current_yaw))
+            if abs(error) <= math.radians(45.0):
+                front.append(index)
+        if not front:
+            raise RuntimeError(
+                f"偵測到 {len(centers)} 個 {name}，但目前車頭前方 ±45° "
+                "沒有可選物件；中止指令。")
+
+        front_centers = [centers[index] for index in front]
+        front_bboxes = [bbox_list[index] for index in front]
+        nearest = self.map.select_nearest_obj(
+            front_centers, front_bboxes, self.curr_pos_on_map)
+        center = np.asarray(front_centers[nearest], dtype=float).reshape(2)
+        bbox = np.asarray(front_bboxes[nearest], dtype=float).reshape(4)
+        if (not np.all(np.isfinite(center)) or not np.all(np.isfinite(bbox))
+                or bbox[1] <= bbox[0] or bbox[3] <= bbox[2]):
+            raise RuntimeError(f"{name} 的中心或 bounding box 無效。")
+
+        view = center-curr
+        view_norm = float(np.linalg.norm(view))
+        if view_norm < 1e-6:
+            raise RuntimeError(f"機器人與 {name} 中心重疊，無法定義左右。")
+        view /= view_norm
+        # Grid coordinates are [row down, column right].
+        right = np.array([view[1], -view[0]])
+        side_vector = right if side == "right" else -right
+
+        # Intersect a ray from the semantic center with its axis-aligned bbox.
+        # This is more meaningful than the old half-diagonal for non-square
+        # objects and gives the first boundary point on the requested side.
+        edge_distances = []
+        for coordinate, direction, low, high in (
+                (center[0], side_vector[0], bbox[0], bbox[1]),
+                (center[1], side_vector[1], bbox[2], bbox[3])):
+            if direction > 1e-9:
+                edge_distances.append((high-coordinate)/direction)
+            elif direction < -1e-9:
+                edge_distances.append((low-coordinate)/direction)
+        edge_distances = [distance for distance in edge_distances
+                          if math.isfinite(distance) and distance >= 0]
+        if not edge_distances:
+            raise RuntimeError(f"無法計算 {name} 的 {side} 側邊界。")
+        object_extent_px = min(edge_distances)
+
+        footprint = self.robot_footprint_m
+        if footprint is not None:
+            footprint = np.asarray(footprint, dtype=float)
+            if (footprint.ndim != 2 or footprint.shape[1] != 2
+                    or len(footprint) < 3
+                    or not np.all(np.isfinite(footprint))):
+                raise ValueError("robot_footprint_m 格式無效。")
+            # Convert [row, col] direction to ROS map [x, y]. Goal yaw stays 0.
+            side_world = np.array([side_vector[1], -side_vector[0]])
+            robot_extent_m = max(0.0, -float(
+                np.min(footprint @ side_world)))
+        else:
+            robot_extent_m = self.between_robot_radius_m
+
+        base_distance_px = (object_extent_px
+                            + (robot_extent_m+clearance)/self.map.cs)
+        costs, meta = self._read_global_costmap()
+        goal_yaw = 0.0
+        radial_steps = max(1, int(math.ceil(
+            search_distance_m/meta.resolution)))
+        longitudinal_steps = max(1, int(math.ceil(
+            longitudinal_search_m/meta.resolution)))
+        radial_offsets = np.linspace(0.0, search_distance_m, radial_steps+1)
+        longitudinal_offsets = np.linspace(
+            -longitudinal_search_m, longitudinal_search_m,
+            2*longitudinal_steps+1)
+
+        candidates = []
+        seen = set()
+        rejected_collision = 0
+        rejected_map = 0
+        for radial_m in radial_offsets:
+            for longitudinal_m in longitudinal_offsets:
+                point = (center
+                         + side_vector*(base_distance_px+radial_m/self.map.cs)
+                         + view*(longitudinal_m/self.map.cs))
+                pos = tuple(int(value) for value in np.rint(point))
+                if pos in seen:
+                    continue
+                seen.add(pos)
+                if not all(0 <= value < self.map.gs for value in pos):
+                    rejected_map += 1
+                    continue
+                if footprint is not None:
+                    clear = self._footprint_goal_is_clear(
+                        pos, goal_yaw, costs, meta, footprint, clearance)
+                else:
+                    clear = self._costmap_goal_is_clear(
+                        pos, costs, meta, self.between_robot_radius_m,
+                        clearance, 252)
+                if not clear:
+                    rejected_collision += 1
+                    continue
+                score = radial_m + 0.5*abs(longitudinal_m)
+                candidates.append((score, pos, radial_m, longitudinal_m))
+
+        side_label = "右側" if side == "right" else "左側"
+        print(
+            f"[{side_label}停靠搜尋] 物件中心={tuple(center)}，"
+            f"ROS yaw={math.degrees(current_yaw):.1f}°，"
+            f"候選={len(seen)}，碰撞拒絕={rejected_collision}，"
+            f"圖外拒絕={rejected_map}，合法={len(candidates)}",
+            flush=True,
+        )
+        if not candidates:
+            raise RuntimeError(
+                f"{name} 的{side_label}沒有可容納完整車身的停靠點；"
+                "未送出導航目標。")
+
+        candidates.sort(key=lambda item: item[0])
+        start = self.current_world_pose
+        planned = 0
+        for _, pos, radial_m, longitudinal_m in candidates:
+            if planned >= max_path_checks:
+                break
+            planned += 1
+            goal = self._make_goal(pos)
+            path = self.navigator.getPath(
+                start, goal, planner_id="GridBased", use_start=True)
+            if path is None or not path.poses:
+                print(f"[{side_label}候選 {planned}] {pos}：無路徑", flush=True)
+                continue
+            end = path.poses[-1].pose.position
+            endpoint_error = math.hypot(end.x-goal.pose.position.x,
+                                        end.y-goal.pose.position.y)
+            if endpoint_error > meta.resolution+1e-6:
+                print(f"[{side_label}候選 {planned}] {pos}：規劃終點偏差 "
+                      f"{endpoint_error:.2f}m", flush=True)
+                continue
+
+            latest_costs, latest_meta = self._read_global_costmap()
+            if footprint is not None:
+                still_clear = self._footprint_goal_is_clear(
+                    pos, goal_yaw, latest_costs, latest_meta,
+                    footprint, clearance)
+            else:
+                still_clear = self._costmap_goal_is_clear(
+                    pos, latest_costs, latest_meta,
+                    self.between_robot_radius_m, clearance, 252)
+            if not still_clear:
+                print(f"[{side_label}候選 {planned}] {pos}：成本圖已更新，跳過",
+                      flush=True)
+                continue
+
+            wx, wy = self._grid_to_world(pos)
+            print(
+                f"[{side_label}採用] grid={pos}，map=({wx:.3f}, {wy:.3f})m，"
+                f"向外增加={radial_m:.2f}m，縱向偏移={longitudinal_m:.2f}m，"
+                "goal yaw=0.0°",
+                flush=True,
+            )
+            return self._navigate_and_wait(goal)
+
+        raise RuntimeError(
+            f"{name} 的{side_label}前 {planned} 個安全候選點皆無可接受路徑；"
+            "未送出導航目標。")
+
+    def move_to_left(self, name: str):
+        return self._move_to_object_side(name, "left")
 
     def move_to_right(self, name: str):
-        self._set_nav_curr_pose()
-        pos = self.map.get_right_pos(self.curr_pos_on_map, self.curr_ang_deg_on_map, name)
-        self.move_to(pos)
+        return self._move_to_object_side(name, "right")
 
     def _footprint_goal_is_clear(self, pos, yaw, costs, meta, footprint_m,
                                  clearance_m):
@@ -929,9 +1235,9 @@ class TracerLangRobot:
                 <= (radius_cells + math.sqrt(0.5))**2)
         return not np.any(costs[y0:y1, x0:x1][disk] >= 254)
 
-    def move_to_object(self, name: str, safe_distance_m: float = 0.50,
+    def move_to_object(self, name: str, safe_distance_m: float = 0.45,
                        distance_tolerance_m: float = 0.10,
-                       robot_radius_m: float = 0.45,
+                       robot_radius_m: float = 0.3,
                        clearance_m: float = 0.05,
                        max_path_checks: int = 12,
                        max_center_cost: int = 200):
@@ -975,8 +1281,8 @@ class TracerLangRobot:
         for radius in radii:
             for angle in np.linspace(0, 2*math.pi, 72, endpoint=False):
                 unit = np.array([math.sin(angle), math.cos(angle)])
-                if np.dot(unit, approach) >= -1e-9:
-                    points.append(edge + unit * radius / self.map.cs)
+                # if np.dot(unit, approach) >= -1e-9:
+                points.append(edge + unit * radius / self.map.cs)
         for point in points:
             pos = tuple(np.rint(point).astype(int))
             if pos in seen or not all(0 <= value < self.map.gs for value in pos):
@@ -1004,6 +1310,22 @@ class TracerLangRobot:
             raise RuntimeError(f"找不到 {name} 外 {safe_distance_m:.2f}±"
                                f"{distance_tolerance_m:.2f}m 的安全停靠點；中止指令。")
         candidates.sort(key=lambda item: item[0])
+        print(
+            f"[停靠搜尋] 去重後取樣點={len(seen)}，"
+            f"合格候選點={len(candidates)}，"
+            f"最多檢查路徑={max_path_checks}",
+            flush=True,
+        )
+
+        for rank, (score, pos, nearest, measured) in enumerate(candidates, start=1):
+            wx, wy = self._grid_to_world(pos)
+            print(
+                f"[候選 {rank:03d}] grid={pos}，"
+                f"map=({wx:.3f}, {wy:.3f})m，"
+                f"物件邊緣距離={measured:.3f}m，"
+                f"score={score:.3f}",
+                flush=True,
+            )
         start = self.current_world_pose
         for _, pos, face_pos, measured in candidates[:max_path_checks]:
             goal = self._make_goal(pos, face_pos)

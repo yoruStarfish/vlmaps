@@ -354,7 +354,8 @@ class Map:
             # y = -y
 
             # center_angle = np.arctan2(y - y_org, x - x_org)
-            center_angle = np.arctan2(-col + col_org, -row + row_org)
+            # center_angle = np.arctan2(-col + col_org, -row + row_org)
+            center_angle = np.arctan2(-row + row_org, -col + col_org)
             if (
                 np.abs(center_angle - theta) < fov_rad_2
                 or (theta > pi_2 and center_angle < -pi_2 and np.abs(2 * np.pi - theta + center_angle) < fov_rad_2)
