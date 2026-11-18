@@ -1,9 +1,12 @@
+import math
 import os
 import pickle
 import numpy as np
 import h5py
 from omegaconf import DictConfig, OmegaConf
+from geometry_msgs.msg import PoseStamped, Twist
 
+import rclpy
 from vlmaps.map.map import Map
 
 from typing import List, Tuple, Dict, Any
@@ -42,16 +45,21 @@ class TracerLangRobot:
         self.localization_node = localization_node
         self.wait_fn = wait_fn
         self.current_world_pose = None
+        self.vlmaps_data_save_dirs = []
+        self.empty_recorded_actions()
         # Match these to the real robot and BOTH Nav2 costmaps.
         self.between_robot_radius_m = robot_radius_m
         self.between_clearance_m = robot_clearance_m
         self.robot_footprint_m = robot_footprint_m
 
         # Fixed-corridor experiment for move_in_between('laptop',
-        # 'cardboard box'). Set this to the measured map-frame (x, y) of A.
+        # 'cardboard box'). Set A to measured map-frame (x, y, qz, qw).
+        # Position is in meters; qx=qy=0. Replace the default +X heading
+        # (qz=0, qw=1) with the measured entry heading before use.
         # None keeps the existing Nav2-only move_in_between behavior enabled.
-        self.fixed_corridor_entry_map = (-0.529, 5.066)
+        self.fixed_corridor_entry_map = (-0.242, 5.171, 0.0, 1.0)
         self.fixed_corridor_speed_mps = 0.1
+        self.fixed_corridor_motion_timeout_s = 120.0
         self.fixed_corridor_goal_tolerance_m = 0.15
 
     def get_vlmaps_data_dirs(self):
@@ -77,6 +85,8 @@ class TracerLangRobot:
             "other"
         ]
         self.map.init_categories(categories)
+        if data_dir not in self.vlmaps_data_save_dirs:
+            self.vlmaps_data_save_dirs.append(data_dir)
 
     def empty_recorded_actions(self):
         self.recorded_actions_list = []
@@ -97,46 +107,13 @@ class TracerLangRobot:
 
 
     def _set_nav_curr_pose(self):
+        """Refresh navigation pose from TF rather than the timer's cached pose.
+
+        A single spin_once can process a TF subscription without firing the
+        localization timer, leaving pose_publisher at its pre-navigation pose.
+        Require a recent composed map -> base_link transform instead.
         """
-        Set self.curr_pos_on_map and self.curr_ang_deg_on_map
-        based on the ROS localization estimate (not ground truth)
-
-        向 ROS 2 取得當前真實座標，並換算成 VLMaps 網格 (row, col) 與角度
-        """
-        import rclpy
-        import math
-        import tf_transformations
-
-        if self.localization_node is None:
-            raise RuntimeError("未綁定 localization_node，無法更新位置。")
-
-        # 更新 ROS 2 座標
-        rclpy.spin_once(self.localization_node, timeout_sec=0.2)
-        current_pose = self.localization_node.pose_publisher.get_pose()
-
-        if current_pose is None:
-            raise RuntimeError("無法取得機器人當前座標；中止指令。")
-
-        if current_pose.header.frame_id != "map":
-            raise RuntimeError("定位 PoseStamped 必須使用 map 座標系。")
-        self.current_world_pose = current_pose
-        world_x = current_pose.pose.position.x
-        world_y = current_pose.pose.position.y
-
-        # 轉換為 VLMaps 網格座標
-        grid_size = self.map.gs
-        cell_size = self.map.cs
-        center_offset = grid_size / 2.0
-
-        col = int(round((world_x / cell_size) + center_offset))
-        row = int(round((-world_y / cell_size) + center_offset))
-
-        self.curr_pos_on_map = [row, col]
-
-        # 計算當前角度 (Yaw 轉 Degree)
-        q = current_pose.pose.orientation
-        _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
-        self.curr_ang_deg_on_map = math.degrees(yaw)
+        self._refresh_map_pose(max_tf_age_s=0.5, wait_timeout_s=3.0)
 
     def execute_actions(self, actions_list: List[Any]):
         return NotImplementedError
@@ -223,18 +200,22 @@ class TracerLangRobot:
         return self._navigate_and_wait(goal)
 
     def _refresh_rotation_pose(self, max_tf_age_s=2.0, wait_timeout_s=3.0):
+        """Refresh the shared map pose for rotation callers."""
+        return self._refresh_map_pose(max_tf_age_s, wait_timeout_s)
+
+    def _refresh_map_pose(self, max_tf_age_s=2.0, wait_timeout_s=3.0):
         """Wait briefly for a fresh composed TF, then update the cached pose.
 
-        LocalizationNode is not spun while wait_for_task() blocks on Nav2, so
-        its TF buffer can still contain the pose from before navigation when a
-        task completes. Drain callbacks for a bounded interval instead of
-        rejecting that first stale sample immediately.
+        The TF buffer may still contain samples from before navigation,
+        especially with an external wait_fn that does not spin localization.
+        Drain callbacks for a bounded interval and validate TF timestamps
+        instead of trusting the localization timer's cached PoseStamped.
         """
         import math
         import rclpy
         from tf2_ros import TransformException
         if self.localization_node is None:
-            raise RuntimeError("未綁定 localization_node，無法更新旋轉定位。")
+            raise RuntimeError("未綁定 localization_node，無法更新定位。")
         if (not all(math.isfinite(v) for v in
                     (max_tf_age_s, wait_timeout_s))
                 or max_tf_age_s <= 0 or wait_timeout_s <= 0):
@@ -251,6 +232,9 @@ class TracerLangRobot:
             except TransformException as exc:
                 last_problem = str(exc)
                 continue
+            if candidate.header.frame_id != 'map' or candidate.child_frame_id != 'base_link':
+                last_problem = "TF 座標系不是 map -> base_link"
+                continue
             age = (self.localization_node.get_clock().now() -
                    Time.from_msg(candidate.header.stamp)).nanoseconds / 1e9
             if math.isfinite(age) and -0.1 <= age <= max_tf_age_s:
@@ -263,9 +247,9 @@ class TracerLangRobot:
         t, q = trans.transform.translation, trans.transform.rotation
         values = [t.x, t.y, q.x, q.y, q.z, q.w]
         if not all(math.isfinite(v) for v in values):
-            raise RuntimeError("旋轉定位含無效座標。")
+            raise RuntimeError("定位含無效座標。")
         if sum(v*v for v in values[2:]) < 1e-12:
-            raise RuntimeError("旋轉定位四元數無效。")
+            raise RuntimeError("定位四元數無效。")
         _, _, yaw = tf_transformations.euler_from_quaternion(values[2:])
         pose = PoseStamped()
         pose.header = trans.header
@@ -605,96 +589,207 @@ class TracerLangRobot:
                 self.navigator.destroy_publisher(publisher)
 
 
+    @staticmethod
+    def _front_gap_from_scan(scan, front_offset_m, half_width_m):
+        """Return the nearest observed obstacle's forward gap from the front.
+
+        /scan must already be in base_link (+X forward, +Y left). Project
+        ranges onto X and inspect the strip covering the configured body width.
+        Unknown/no-return rays do not establish free space.
+        """
+        if scan.header.frame_id != "base_link":
+            raise ValueError("scan 必須在 base_link 座標系；請使用已轉換的 /scan。")
+        values = (scan.angle_min, scan.angle_increment, scan.range_min,
+                  scan.range_max, front_offset_m, half_width_m)
+        if (not all(math.isfinite(value) for value in values)
+                or scan.angle_increment <= 0 or scan.range_min < 0
+                or scan.range_max <= scan.range_min
+                or front_offset_m < 0 or half_width_m <= 0):
+            raise ValueError("scan 角度、量測範圍或車身尺寸無效。")
+        ranges = np.asarray(scan.ranges, dtype=float)
+        if ranges.ndim != 1 or not len(ranges):
+            raise ValueError("scan 沒有量測資料。")
+        angles = scan.angle_min + np.arange(len(ranges))*scan.angle_increment
+        if not angles[0] <= 0 <= angles[-1]:
+            raise ValueError("scan 視野沒有涵蓋車頭正前方。")
+        valid = (np.isfinite(ranges) & (ranges > 0)
+                 & (ranges >= scan.range_min) & (ranges <= scan.range_max))
+        # Filter before multiplication so inf * 0 cannot produce NaN warnings.
+        xs = ranges[valid]*np.cos(angles[valid])
+        ys = ranges[valid]*np.sin(angles[valid])
+        in_front = (xs > 1e-9) & (np.abs(ys) <= half_width_m + 1e-9)
+        if not np.any(in_front):
+            raise RuntimeError(
+                "車身前方通道沒有有效障礙物回波；不可把 inf/缺測當成可前進距離。")
+        return max(0.0, float(np.min(xs[in_front])) - front_offset_m)
+
+    def get_forward_approach_distance(self, threshold_m: float,
+                                      front_offset_m=None, half_width_m=None,
+                                      scan_topic="/scan", timeout_s=3.0,
+                                      max_scan_age_s=0.5):
+        """Read one fresh scan and return max(front_gap - threshold_m, 0).
+
+        All distances are meters. front_gap is longitudinal distance from the
+        front of the robot to the nearest observed point in its forward strip.
+        threshold_m is the desired remaining FRONT gap, not a base-center gap.
+        Geometry defaults to robot_footprint_m extents, or the configured disk
+        radius if no footprint exists. Override these with measured dimensions
+        when needed. This is a measurement only: no motion is commanded and
+        drive_forward() is not called. No valid measurement raises an error.
+
+        Range/height filtering upstream can hide obstacles. A returned distance
+        describes observed points; it does not certify a collision-free path.
+        """
+        from sensor_msgs.msg import LaserScan
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+
+        if (not all(math.isfinite(value) for value in
+                    (threshold_m, timeout_s, max_scan_age_s))
+                or threshold_m < 0 or timeout_s <= 0 or max_scan_age_s <= 0
+                or not isinstance(scan_topic, str) or not scan_topic.strip()):
+            raise ValueError("保留間距、等待時間、scan 新鮮度或 topic 無效。")
+        if front_offset_m is None or half_width_m is None:
+            footprint = getattr(self, "robot_footprint_m", None)
+            if footprint is not None:
+                footprint = np.asarray(footprint, dtype=float)
+                if (footprint.ndim != 2 or footprint.shape[1] != 2
+                        or len(footprint) < 3 or not np.all(np.isfinite(footprint))):
+                    raise ValueError("robot_footprint_m 格式無效。")
+                default_front = float(np.max(footprint[:, 0]))
+                default_half_width = float(np.max(np.abs(footprint[:, 1])))
+            else:
+                default_front = default_half_width = self.between_robot_radius_m
+            front_offset_m = default_front if front_offset_m is None else front_offset_m
+            half_width_m = default_half_width if half_width_m is None else half_width_m
+        if (not all(math.isfinite(value) for value in (front_offset_m, half_width_m))
+                or front_offset_m < 0 or half_width_m <= 0):
+            raise ValueError("車頭偏移須非負，車身半寬須為正有限值。")
+        node = getattr(self, "localization_node", None)
+        if node is None:
+            node = getattr(self, "navigator", None)
+        if node is None:
+            raise RuntimeError("未綁定 ROS node，無法訂閱 scan。")
+        latest = [None]
+
+        def receive_scan(message):
+            latest[0] = message
+
+        subscription = node.create_subscription(
+            LaserScan, scan_topic, receive_scan,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        deadline = time.monotonic() + timeout_s
+        last_problem = "尚未收到 scan"
+        try:
+            while rclpy.ok() and time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.05)
+                scan = latest[0]
+                if scan is None:
+                    continue
+                stamp = scan.header.stamp.sec + scan.header.stamp.nanosec / 1e9
+                age = node.get_clock().now().nanoseconds / 1e9 - stamp
+                if stamp <= 0 or not math.isfinite(age) or not -0.1 <= age <= max_scan_age_s:
+                    last_problem = f"scan 時間戳無效或過期，age={age:.3f}s"
+                    continue
+                gap = self._front_gap_from_scan(scan, front_offset_m, half_width_m)
+                distance = max(0.0, gap - threshold_m)
+                print(
+                    f"[前方距離] 車頭至回波 x={gap:.3f}m，保留間距 y={threshold_m:.3f}m，"
+                    f"回傳 max(x-y, 0)={distance:.3f}m，"
+                    f"車頭偏移={front_offset_m:.3f}m，半寬={half_width_m:.3f}m，"
+                    f"scan age={age:.3f}s", flush=True)
+                return distance
+            raise RuntimeError(f"等待有效 scan 逾時或 ROS 已停止（{last_problem}）")
+        finally:
+            node.destroy_subscription(subscription)
+
+    def drive_forward(self, distance_m):
+        """Drive for distance/speed seconds without TF or odometry feedback."""
+        if not math.isfinite(distance_m) or distance_m < 0:
+            raise ValueError('前進距離必須為非負有限值')
+        speed = self.fixed_corridor_speed_mps
+        timeout = self.fixed_corridor_motion_timeout_s
+        if (not all(math.isfinite(value) for value in (speed, timeout))
+                or speed <= 0 or timeout <= 0):
+            raise ValueError('直行速度與逾時必須為正有限值')
+        duration = distance_m / speed
+        if not math.isfinite(duration) or duration > timeout:
+            raise ValueError('所需直行時間超過 fixed_corridor_motion_timeout_s')
+        if self.navigator is None or not self.navigator.isTaskComplete():
+            raise RuntimeError('Nav2 尚未完成，禁止開始定時直行。')
+        self.navigator.get_logger().info(
+            f'定時直行：距離 {distance_m:.3f} m / 速度 {speed:.3f} m/s'
+            f' = {duration:.2f} 秒（不使用 TF，距離為估計值）')
+        publisher = self.navigator.create_publisher(Twist, '/cmd_vel_filtered', 10)
+        twist = Twist()
+        twist.linear.x = speed
+        start = time.monotonic()
+        try:
+            while rclpy.ok():
+                elapsed = time.monotonic() - start
+                if elapsed >= duration:
+                    self.navigator.get_logger().info('定時直行結束')
+                    return TaskResult.SUCCEEDED
+                if elapsed >= timeout:
+                    raise RuntimeError('定時直行超時')
+                publisher.publish(twist)
+                time.sleep(min(0.05, duration - elapsed, timeout - elapsed))
+            raise RuntimeError('ROS 已關閉，直行中止')
+        finally:
+            try:
+                if rclpy.ok():
+                    for _ in range(5):
+                        publisher.publish(Twist())
+                        time.sleep(0.02)
+            finally:
+                self.navigator.destroy_publisher(publisher)
 
     def _move_between_via_fixed_entry(self, name_a, name_b):
-        """Navigate to A, rotate toward B, then drive straight to B."""
-        import math
-        import numpy as np
+        """Reach A with its configured quaternion, then drive the A-B distance.
 
-        entry = np.asarray(
-            self.fixed_corridor_entry_map, dtype=float
-        ).reshape(-1)
-
-        if len(entry) != 2 or not np.all(np.isfinite(entry)):
-            raise ValueError(
-                "fixed_corridor_entry_map 必須是 map 座標 (x, y)。"
-            )
+        A is map-frame (x, y, qz, qw); B is the semantic midpoint converted
+        from VLMap row/col to map meters. Only position enters the distance.
+        No extra rotation, lateral check, or arrival-distance subtraction is
+        performed. Timed forward motion follows the heading reached at A.
+        """
+        entry = np.asarray(self.fixed_corridor_entry_map, dtype=float).reshape(-1)
+        if len(entry) != 4 or not np.all(np.isfinite(entry)):
+            raise ValueError('fixed_corridor_entry_map 必須是 map 座標 (x, y, qz, qw)。')
+        entry_x, entry_y, qz, qw = (float(value) for value in entry)
+        quaternion_norm = math.hypot(qz, qw)
+        if not math.isfinite(quaternion_norm) or quaternion_norm < 1e-6:
+            raise ValueError('入口朝向 qz、qw 必須構成有效四元數。')
+        qz, qw = qz / quaternion_norm, qw / quaternion_norm
+        if not math.isfinite(self.map.cs) or self.map.cs <= 0:
+            raise ValueError('地圖解析度必須為正有限值（m/cell）。')
 
         self._set_nav_curr_pose()
-
-        object_a = np.asarray(
-            self.get_pos(name_a), dtype=float
-        ).reshape(2)
-
-        object_b = np.asarray(
-            self.get_pos(name_b), dtype=float
-        ).reshape(2)
-
+        object_a = np.asarray(self.get_pos(name_a), dtype=float).reshape(2)
+        object_b = np.asarray(self.get_pos(name_b), dtype=float).reshape(2)
+        if not np.all(np.isfinite([object_a, object_b])):
+            raise RuntimeError('between 物件座標無效；中止指令。')
         midpoint = (object_a + object_b) / 2.0
         target_x, target_y = self._grid_to_world(midpoint)
+        # Both endpoints are now map-frame meters. Quaternion components
+        # never enter this 2-D Euclidean distance calculation.
+        forward_m = math.hypot(target_x - entry_x, target_y - entry_y)
+        if not math.isfinite(forward_m):
+            raise RuntimeError('A 與 between 點 B 的距離無效；中止指令。')
 
-        # 使用原本固定 A -> B 的角度計算
-        dx = target_x - entry[0]
-        dy = target_y - entry[1]
-
-        if (
-            not all(math.isfinite(v) for v in (
-                target_x, target_y, dx, dy
-            ))
-            or math.hypot(dx, dy) < 0.2
-        ):
-            raise RuntimeError(
-                "A 與兩物件中心 B 無法形成有效直行路段。"
-            )
-
-        entry_yaw = math.atan2(dy, dx)
-
-        entry_goal = self._make_world_goal(
-            entry[0],
-            entry[1],
-            entry_yaw
-        )
-
+        entry_goal = self._make_world_goal(entry_x, entry_y, 0.0)
+        entry_goal.pose.orientation.x = 0.0
+        entry_goal.pose.orientation.y = 0.0
+        entry_goal.pose.orientation.z = qz
+        entry_goal.pose.orientation.w = qw
         print(
-            f"固定走道模式: Nav2 前往 "
-            f"A=({entry[0]:.2f}, {entry[1]:.2f})m，"
-            f"面向 B=({target_x:.2f}, {target_y:.2f})m，"
-            f"目標角度={math.degrees(entry_yaw):.1f}°",
-            flush=True
-        )
+            f'固定走道模式: A map=({entry_x:.3f}, {entry_y:.3f})m，'
+            f'qz={qz:.6f}, qw={qw:.6f}；'
+            f'B grid=({midpoint[0]:.3f}, {midpoint[1]:.3f})，'
+            f'cell_size={self.map.cs:.6f}m/cell，'
+            f'B map=({target_x:.3f}, {target_y:.3f})m，'
+            f'forward_m={forward_m:.3f}m', flush=True)
 
-        # 1. Nav2 導航到 A
         self._navigate_and_wait(entry_goal)
-
-        # 2. 使用原本 A -> B 的角度旋轉
-        print(
-            f"固定走道模式: 已抵達 A，"
-            f"開始對準 B，目標角度="
-            f"{math.degrees(entry_yaw):.1f}°",
-            flush=True
-        )
-
-        self._rotate_to_yaw(
-            target_yaw=entry_yaw,
-            timeout_s=30.0,
-            max_wz=0.6,
-            yaw_tolerance_deg=3.0
-        )
-
-        # 3. 對準後直行
-        print(
-            "固定走道模式: 已對準 B，開始低速直行。",
-            flush=True
-        )
-
-        result = self._drive_straight_to_between_target(
-            target_x,
-            target_y
-        )
-
-        self._set_nav_curr_pose()
-
-        return result
+        return self.drive_forward(forward_m)
 
 
     def turn(self, angle_deg: float):
@@ -1036,9 +1131,9 @@ class TracerLangRobot:
         import math
 
         pair = {name_a.strip().casefold(), name_b.strip().casefold()}
-        if (pair == {'laptop', 'cardboard box'} and
-                getattr(self, 'fixed_corridor_entry_map', None) is not None):
-            return self._move_between_via_fixed_entry(name_a, name_b)
+        # if (pair == {'laptop', 'cardboard box'} and
+        #         getattr(self, 'fixed_corridor_entry_map', None) is not None):
+        #     return self._move_between_via_fixed_entry(name_a, name_b)
         radius = self.between_robot_radius_m if robot_radius_m is None else robot_radius_m
         margin = self.between_clearance_m if clearance_m is None else clearance_m
         footprint = self.robot_footprint_m if footprint_m is None else footprint_m
@@ -1235,30 +1330,266 @@ class TracerLangRobot:
                 <= (radius_cells + math.sqrt(0.5))**2)
         return not np.any(costs[y0:y1, x0:x1][disk] >= 254)
 
-    def move_to_object(self, name: str, safe_distance_m: float = 0.45,
+    def _get_object_instances(self, name: str):
+        """Return valid (polygon, center, bbox) instances in VLMap row/col units."""
+        from shapely.geometry import Polygon
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("物件名稱不可為空。")
+        contours, centers, bboxes = self.map.get_pos(name)
+        ids = self.map.filter_small_objects(bboxes, area_thres=10)
+        instances = []
+        for index in ids:
+            points = np.asarray(contours[index], dtype=float).reshape(-1, 2)
+            if len(points) < 3 or not np.all(np.isfinite(points)):
+                continue
+            polygon = Polygon(points)
+            if polygon.is_empty or not polygon.is_valid or polygon.area <= 0:
+                continue
+            instances.append((polygon, centers[index], bboxes[index]))
+        if not instances:
+            raise RuntimeError(f"找不到可靠的物件輪廓：{name}；中止指令。")
+        return instances
+
+    def _report_object_location(self, name, contour, instance_index, instance_count):
+        """Report the selected semantic polygon using the runtime map transform."""
+        from shapely.geometry import Point
+
+        rmin, cmin, rmax, cmax = contour.bounds
+        center_grid = ((rmin+rmax)/2, (cmin+cmax)/2)
+        center_world = self._grid_to_world(center_grid)
+        curr = np.asarray(self.curr_pos_on_map, dtype=float)
+        boundary = contour.exterior
+        nearest = boundary.interpolate(boundary.project(Point(*curr)))
+        edge_grid = (nearest.x, nearest.y)
+        edge_world = self._grid_to_world(edge_grid)
+        vertices_world = [self._grid_to_world(point) for point in boundary.coords]
+        world = np.asarray(vertices_world)
+        distance = float(contour.distance(Point(*curr))*self.map.cs)
+        info = dict(name=name, instance_index=int(instance_index),
+                    instance_count=int(instance_count), frame_id="map",
+                    center_grid=list(center_grid), center_world=list(center_world),
+                    nearest_edge_grid=list(edge_grid), nearest_edge_world=list(edge_world),
+                    contour_world=[list(point) for point in vertices_world],
+                    robot_world=list(self._grid_to_world(curr)),
+                    center_to_edge_m=distance)
+        print(
+            f"[VLMap 查詢] {name}：有效物件數={instance_count}，"
+            f"選中索引={instance_index}（從 0 起算）\n"
+            f"  輪廓包圍盒中心 grid(row,col)=({center_grid[0]:.2f}, {center_grid[1]:.2f})，"
+            f"map(x,y)=({center_world[0]:.3f}, {center_world[1]:.3f})m\n"
+            f"  輪廓範圍 map: x=[{world[:, 0].min():.3f}, {world[:, 0].max():.3f}]，"
+            f"y=[{world[:, 1].min():.3f}, {world[:, 1].max():.3f}]m\n"
+            f"  最近語意邊緣 map=({edge_world[0]:.3f}, {edge_world[1]:.3f})m，"
+            f"目前中心至邊緣={distance:.3f}m", flush=True)
+        try:
+            self._publish_object_location_markers(info)
+        except Exception as exc:
+            # Diagnostic visualization must not change navigation decisions.
+            print(f"[VLMap 查詢] RViz 標記發布失敗：{exc}", flush=True)
+        return info
+
+    def _publish_object_location_markers(self, info):
+        """Keep the latest selected contour available to late RViz subscribers."""
+        from geometry_msgs.msg import Point
+        from visualization_msgs.msg import Marker, MarkerArray
+        from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+
+        node = getattr(self, "navigator", None)
+        if node is None:
+            node = getattr(self, "localization_node", None)
+        if node is None:
+            return
+        publisher = getattr(self, "_object_debug_publisher", None)
+        if publisher is None:
+            qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+            publisher = node.create_publisher(MarkerArray, '/vlmaps/object_debug', qos)
+            self._object_debug_publisher = publisher
+
+        def point(xy, z=0.08):
+            return Point(x=float(xy[0]), y=float(xy[1]), z=float(z))
+
+        def marker(index, kind, color):
+            item = Marker()
+            item.header.frame_id = "map"
+            item.ns = "vlmap_selected_object"
+            item.id = index
+            item.type = kind
+            item.action = Marker.ADD
+            item.pose.orientation.w = 1.0
+            item.color.r, item.color.g, item.color.b = color
+            item.color.a = 1.0
+            return item
+
+        contour = marker(0, Marker.LINE_STRIP, (1.0, 0.1, 0.1))
+        contour.scale.x = 0.03
+        contour.points = [point(xy) for xy in info['contour_world']]
+        center = marker(1, Marker.SPHERE, (1.0, 1.0, 0.0))
+        center.pose.position = point(info['center_world'])
+        center.scale.x = center.scale.y = center.scale.z = 0.12
+        edge = marker(2, Marker.SPHERE, (0.0, 1.0, 1.0))
+        edge.pose.position = point(info['nearest_edge_world'])
+        edge.scale.x = edge.scale.y = edge.scale.z = 0.10
+        distance = marker(3, Marker.LINE_LIST, (0.2, 0.5, 1.0))
+        distance.scale.x = 0.02
+        distance.points = [point(info['robot_world']), point(info['nearest_edge_world'])]
+        label = marker(4, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0))
+        label.pose.position = point(info['center_world'], z=0.4)
+        label.scale.z = 0.16
+        label.text = f"{info['name']} [{info['instance_index']}] (VLMap)"
+        publisher.publish(MarkerArray(markers=[contour, center, edge, distance, label]))
+
+    def inspect_object(self, name: str):
+        """Inspect the same nearest instance as move_to_object, without moving."""
+        self._set_nav_curr_pose()
+        instances = self._get_object_instances(name)
+        index = self.map.select_nearest_obj(
+            [item[1] for item in instances], [item[2] for item in instances],
+            self.curr_pos_on_map)
+        return self._report_object_location(name, instances[index][0], index, len(instances))
+
+    def move_to_object(self, name: str, safe_distance_m: float = 0.3, # 中心到物件語意邊緣，目標距離 30cm
                        distance_tolerance_m: float = 0.10,
-                       robot_radius_m: float = 0.3,
-                       clearance_m: float = 0.05,
+                       robot_radius_m: float = None,
+                       clearance_m: float = 0.05, # 車身外額外保留 5cm 的碰撞檢查間距
                        max_path_checks: int = 12,
-                       max_center_cost: int = 200):
-        """Choose a clear, reachable stopping point at the requested distance.
+                       max_center_cost: int = 200): # 停靠中心所在成本格必須 ≤ 200
+        """Dock around the nearest instance using center-to-edge distance.
+
+        Prefer the configured footprint unless robot_radius_m is supplied.
+        """
+        self._set_nav_curr_pose()
+        instances = self._get_object_instances(name)
+        index = self.map.select_nearest_obj(
+            [item[1] for item in instances], [item[2] for item in instances],
+            self.curr_pos_on_map)
+        self._report_object_location(name, instances[index][0], index, len(instances))
+
+        # 第一段：由 Nav2 導航到選定的停靠點附近。
+        result = self._move_to_object_instance(
+            name,
+            instances[index][0],
+            safe_distance_m,
+            distance_tolerance_m,
+            robot_radius_m,
+            clearance_m,
+            max_path_checks,
+            max_center_cost,
+            verify_arrival_distance=False, # 因為第一項是 False，就不會因為這段「語意距離不符合」而報錯，會繼續讀取 scan、取得 distance，再決定是否直行
+        )
+
+        # 第二段：讀取 scan，計算車頭還能向前多少。
+        distance = self.get_forward_approach_distance(
+            threshold_m=0.15,
+            front_offset_m=0.25,
+            half_width_m=0.25,
+        )
+
+        print(f"[最後靠近] 計算前進距離：{distance:.3f}m", flush=True)
+
+        # 已經足夠近，就不前進。
+        if distance <= 0.0:
+            return result
+
+        # 第三段：使用既有 drive_forward() 執行固定距離直行。
+        return self.drive_forward(distance)
+        
+
+    def move_to_object_near(self, name: str, reference_name: str,
+                            near_distance_m: float = 0.8,
+                            safe_distance_m: float = 0.45,
+                            ambiguity_tolerance_m: float = 0.10,
+                            distance_tolerance_m: float = 0.10,
+                            robot_radius_m: float = None,
+                            clearance_m: float = 0.05,
+                            max_path_checks: int = 12,
+                            max_center_cost: int = 200):
+        """Navigate to the target instance closest to a reference category.
+
+        Near means minimum polygon distance in the 2-D map, in meters.
+        Rank each target by its nearest reference across all reference instances.
+        Reject missing matches or different targets whose scores are within
+        ambiguity_tolerance_m. Multiple references near one target are allowed.
+        Height, same-table membership and visibility are not inferred.
+        """
+        import math
+
+        if (not all(math.isfinite(value) for value in
+                    (near_distance_m, ambiguity_tolerance_m, self.map.cs))
+                or near_distance_m <= 0 or ambiguity_tolerance_m < 0
+                or self.map.cs <= 0):
+            raise ValueError("near 距離、歧義容許值或地圖解析度無效。")
+        if (not isinstance(name, str) or not isinstance(reference_name, str)
+                or not name.strip() or not reference_name.strip()
+                or name.strip().casefold() == reference_name.strip().casefold()):
+            raise ValueError("目標與參考物件須為不同且非空的類別名稱。")
+        targets = self._get_object_instances(name)
+        references = self._get_object_instances(reference_name)
+        ranked = []
+        for index, (polygon, _, _) in enumerate(targets):
+            distance, reference_index = min(
+                (polygon.distance(reference[0]) * self.map.cs, ref_index)
+                for ref_index, reference in enumerate(references))
+            if distance <= near_distance_m:
+                ranked.append((distance, index, reference_index))
+        ranked.sort()
+        if not ranked:
+            raise RuntimeError(
+                f"找不到 {reference_name} 旁 {near_distance_m:.2f}m 內的 {name}；中止指令。")
+        if (len(ranked) > 1 and
+                ranked[1][0] - ranked[0][0] <= ambiguity_tolerance_m):
+            raise RuntimeError(
+                f"{reference_name} 旁有多個距離相近的 {name}，目標不明確；中止指令。")
+        distance, index, reference_index = ranked[0]
+        print(f"near: 選定 {name}[{index}]，參考 {reference_name}[{reference_index}]，"
+              f"物件間距離={distance:.3f}m", flush=True)
+        self._set_nav_curr_pose()
+        self._report_object_location(name, targets[index][0], index, len(targets))
+        return self._move_to_object_instance(
+            name, targets[index][0], safe_distance_m, distance_tolerance_m,
+            robot_radius_m, clearance_m, max_path_checks, max_center_cost)
+
+    def _move_to_object_instance(self, name: str, contour, safe_distance_m: float = 0.45,
+                                 distance_tolerance_m: float = 0.10,
+                                 robot_radius_m: float = None,
+                                 clearance_m: float = 0.05,
+                                 max_path_checks: int = 12,
+                                 max_center_cost: int = 200,
+                                 verify_arrival_distance: bool = True):
+        """Navigate to a fixed Shapely polygon without reselecting its category.
 
         Distance is robot/base center to the nearest semantic object edge,
         not robot bumper distance or the object's intrinsic front direction.
-        robot_radius_m must enclose the actual footprint including payload.
+        Use the configured footprint at the goal heading when available.
+        An explicit robot_radius_m overrides it with an enclosing disk; without
+        a configured footprint, retain the conservative 0.40m disk fallback.
         VLMap grid and ROS map must be aligned as in _grid_to_world().
         """
         import math
-        values = [safe_distance_m, distance_tolerance_m, robot_radius_m, clearance_m]
+        from shapely.geometry import Point
+        footprint = (getattr(self, "robot_footprint_m", None)
+                     if robot_radius_m is None else None)
+        robot_radius_m = 0.4 if robot_radius_m is None else robot_radius_m
+        values = [safe_distance_m, distance_tolerance_m, robot_radius_m,
+                  clearance_m, self.map.cs]
         if (not all(math.isfinite(v) for v in values) or safe_distance_m <= 0
-                or robot_radius_m <= 0 or clearance_m < 0
+                or robot_radius_m <= 0 or clearance_m < 0 or self.map.cs <= 0
                 or not 0 < distance_tolerance_m < safe_distance_m
                 or not isinstance(max_path_checks, int) or max_path_checks <= 0
                 or not 0 <= max_center_cost < 253):
             raise ValueError("停靠距離、容許誤差或安全參數無效。")
-        self._set_nav_curr_pose()
+        # Preserve this exact semantic instance throughout planning and arrival.
+        def nearest_edge(position):
+            point = Point(float(position[0]), float(position[1]))
+            boundary = contour.exterior
+            nearest = boundary.interpolate(boundary.project(point))
+            return np.array([nearest.x, nearest.y], dtype=float)
+
         curr = np.asarray(self.curr_pos_on_map, dtype=float)
-        edge = self.map.get_nearest_pos(self.curr_pos_on_map, name)
+        if not np.all(np.isfinite(curr)) or contour.covers(Point(*curr)):
+            raise RuntimeError("機器人位置無效或位於目標輪廓內；中止指令。")
+        edge = nearest_edge(self.curr_pos_on_map)
         if edge is None or np.array_equal(np.asarray(edge), curr):
             raise RuntimeError(f"找不到可靠的物件邊緣：{name}；中止指令。")
         edge = np.asarray(edge, dtype=float).reshape(2)
@@ -1271,51 +1602,82 @@ class TracerLangRobot:
         approach = direction / norm
         preferred = edge + approach * safe_distance_m / self.map.cs
         costs, meta = self._read_global_costmap()
+
+        def goal_rejection_reason(pos, face_pos, costs, meta):
+            if footprint is None:
+                clear = self._costmap_goal_is_clear(
+                    pos, costs, meta, robot_radius_m, clearance_m, max_center_cost)
+                return None if clear else "disk"
+            x, y = self._grid_to_world(pos)
+            fx, fy = self._grid_to_world(face_pos)
+            # Respect the caller's inflation limit as well as the full footprint.
+            ix = math.floor((x-meta.origin.position.x)/meta.resolution)
+            iy = math.floor((y-meta.origin.position.y)/meta.resolution)
+            if not 0 <= iy < costs.shape[0] or not 0 <= ix < costs.shape[1]:
+                return "costmap_outside"
+            if int(costs[iy, ix]) > max_center_cost:
+                return "center_cost"
+            clear = self._footprint_goal_is_clear(
+                pos, math.atan2(fy-y, fx-x), costs, meta, footprint, clearance_m)
+            return None if clear else "footprint"
+
         candidates = []
         seen = set()
-        # Three rings around the nearest edge; preserve the approach-side
-        # half-plane rather than silently moving to the object's far side.
+        rejected = dict(outside=0, inside=0, distance=0, costmap_outside=0,
+                        center_cost=0, footprint=0, disk=0)
         radii = (safe_distance_m, safe_distance_m-distance_tolerance_m*0.8,
                  safe_distance_m+distance_tolerance_m*0.8)
-        points = [curr, preferred]
-        for radius in radii:
-            for angle in np.linspace(0, 2*math.pi, 72, endpoint=False):
-                unit = np.array([math.sin(angle), math.cos(angle)])
-                # if np.dot(unit, approach) >= -1e-9:
-                points.append(edge + unit * radius / self.map.cs)
-        for point in points:
+
+        def sample_points():
+            yield curr
+            yield preferred
+            # Offset the entire contour, so a blocked approach edge does not
+            # hide reachable stopping points on the other sides of the object.
+            for radius in radii:
+                ring = contour.buffer(radius/self.map.cs).exterior
+                count = max(72, int(math.ceil(ring.length)))
+                for index in range(count):
+                    point = ring.interpolate(index*ring.length/count)
+                    yield np.array([point.x, point.y])
+
+        for point in sample_points():
             pos = tuple(np.rint(point).astype(int))
-            if pos in seen or not all(0 <= value < self.map.gs for value in pos):
+            if pos in seen:
                 continue
             seen.add(pos)
-            if not self._costmap_goal_is_clear(pos, costs, meta, robot_radius_m,
-                                                clearance_m, max_center_cost):
+            if not all(0 <= value < self.map.gs for value in pos):
+                rejected['outside'] += 1
                 continue
-            # Re-query the semantic boundary: a circle around one edge alone
-            # would give the wrong distance for wide objects or other edges.
-            nearest = self.map.get_nearest_pos(list(pos), name)
-            if nearest is None or np.array_equal(np.asarray(nearest), pos):
+            if contour.covers(Point(*pos)):
+                rejected['inside'] += 1
                 continue
-            nearest = np.asarray(nearest, dtype=float).reshape(2)
-            # Keep the selected local edge neighborhood to reduce switching
-            # to a distant instance of the same category.
-            if np.linalg.norm(nearest-edge)*self.map.cs > safe_distance_m + distance_tolerance_m:
-                continue
+            nearest = nearest_edge(pos)
             measured = np.linalg.norm(np.asarray(pos)-nearest)*self.map.cs
-            if abs(measured-safe_distance_m) > distance_tolerance_m:
+            if abs(measured-safe_distance_m) > distance_tolerance_m + 1e-9:
+                rejected['distance'] += 1
+                continue
+            reason = goal_rejection_reason(pos, nearest, costs, meta)
+            if reason is not None:
+                rejected[reason] += 1
                 continue
             score = np.linalg.norm(np.asarray(pos)-preferred)*self.map.cs
             candidates.append((score, pos, nearest, measured))
+        shape = "設定的車身輪廓" if footprint is not None else f"半徑 {robot_radius_m:.2f}m 圓形"
+        diagnostics = (
+            f"[停靠搜尋] 車身={shape}，額外間距={clearance_m:.2f}m，"
+            f"中心成本上限={max_center_cost}，去重取樣={len(seen)}，"
+            f"圖外={rejected['outside']}，物件內={rejected['inside']}，"
+            f"距離不符={rejected['distance']}，中心超出成本圖={rejected['costmap_outside']}，"
+            f"中心成本過高={rejected['center_cost']}，"
+            f"車身輪廓碰撞/未知/越界={rejected['footprint']}，"
+            f"圓形檢查拒絕={rejected['disk']}，"
+            f"合格={len(candidates)}，最多檢查路徑={max_path_checks}")
+        print(diagnostics, flush=True)
         if not candidates:
             raise RuntimeError(f"找不到 {name} 外 {safe_distance_m:.2f}±"
-                               f"{distance_tolerance_m:.2f}m 的安全停靠點；中止指令。")
+                               f"{distance_tolerance_m:.2f}m 的安全停靠點；"
+                               "距離為車身中心至物件邊緣，請查看 [停靠搜尋] 統計；中止指令。")
         candidates.sort(key=lambda item: item[0])
-        print(
-            f"[停靠搜尋] 去重後取樣點={len(seen)}，"
-            f"合格候選點={len(candidates)}，"
-            f"最多檢查路徑={max_path_checks}",
-            flush=True,
-        )
 
         for rank, (score, pos, nearest, measured) in enumerate(candidates, start=1):
             wx, wy = self._grid_to_world(pos)
@@ -1342,22 +1704,38 @@ class TracerLangRobot:
                 continue
             # Refresh costmap before sending the actual navigation action.
             latest_costs, latest_meta = self._read_global_costmap()
-            if not self._costmap_goal_is_clear(pos, latest_costs, latest_meta,
-                                               robot_radius_m, clearance_m,
-                                               max_center_cost):
+            reason = goal_rejection_reason(pos, face_pos, latest_costs, latest_meta)
+            if reason is not None:
                 continue
-            print(f"{name} 停靠點 {pos}，地圖邊緣距離 {measured:.2f}m", flush=True)
+            edge_x, edge_y = self._grid_to_world(face_pos)
+            print(
+                f"[停靠目標] {name} grid={pos}，"
+                f"map=({goal.pose.position.x:.3f}, {goal.pose.position.y:.3f})m，"
+                f"語意邊緣=({edge_x:.3f}, {edge_y:.3f})m，"
+                f"中心至語意邊緣={measured:.3f}m", flush=True)
             result = self._navigate_and_wait(goal)
             # Nav2 success uses its configured goal tolerance. Independently
             # check actual localized distance before allowing the next step.
             self._set_nav_curr_pose()
-            actual_edge = self.map.get_nearest_pos(self.curr_pos_on_map, name)
+            p = self.current_world_pose.pose.position
+            actual_pos = np.array([self.map.gs / 2 - p.y / self.map.cs,
+                                   self.map.gs / 2 + p.x / self.map.cs])
+            if (not np.all(np.isfinite(actual_pos)) or
+                    contour.covers(Point(*actual_pos))):
+                raise RuntimeError("抵達後定位無效或位於目標輪廓內；中止後續動作。")
+            actual_edge = nearest_edge(actual_pos)
             if actual_edge is None:
                 raise RuntimeError("抵達後無法驗證物件距離；中止後續動作。")
             ex, ey = self._grid_to_world(actual_edge)
-            p = self.current_world_pose.pose.position
             actual_distance = math.hypot(p.x-ex, p.y-ey)
-            if abs(actual_distance-safe_distance_m) > distance_tolerance_m:
+            goal_error = math.hypot(p.x-goal.pose.position.x, p.y-goal.pose.position.y)
+            print(
+                f"[停靠抵達] map=({p.x:.3f}, {p.y:.3f})m，"
+                f"yaw={self.curr_ang_deg_on_map:.2f}deg，"
+                f"語意邊緣=({ex:.3f}, {ey:.3f})m，"
+                f"中心至語意邊緣={actual_distance:.3f}m，"
+                f"與導航目標偏差={goal_error:.3f}m", flush=True)
+            if (verify_arrival_distance and abs(actual_distance-safe_distance_m) > distance_tolerance_m + 1e-9):
                 raise RuntimeError(f"抵達後定位距離 {actual_distance:.2f}m 不符合 "
                                    f"{safe_distance_m:.2f}±{distance_tolerance_m:.2f}m；"
                                    "中止後續動作。請檢查 Nav2 goal tolerance 與定位。")
