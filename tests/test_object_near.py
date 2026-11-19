@@ -10,6 +10,7 @@ from shapely.geometry import Point, Polygon
 
 from vlmaps.map.map import Map
 from vlmaps.robot.tracer_lang_robot import TracerLangRobot
+from vlmaps.robot.relation_search import RelationCandidate
 
 
 def square(row, col, size=6):
@@ -43,6 +44,22 @@ class ObjectNearTests(unittest.TestCase):
         self.robot.curr_ang_deg_on_map = 0.0
         self.robot._set_nav_curr_pose = Mock()
         self.robot._move_to_object_instance = Mock(return_value='success')
+        # Selection/navigation regressions use already validated hypotheses;
+        # raw map extraction is exercised separately in test_relation_search.
+        def relation_candidates(name, reference_name):
+            result = {}
+            for label in (name, reference_name):
+                result[label] = [RelationCandidate(
+                    i, polygon, 12, 12, (0.3, 0.3, 0.05), (0.8, 0.8),
+                    0.2, 1.0, True, '')
+                    for i, (polygon, _, _) in enumerate(
+                        self.robot._get_object_instances(label))]
+            self.robot._relation_candidates = result
+            return result
+        self.robot._get_relation_candidates = Mock(side_effect=relation_candidates)
+        # This suite tests semantic instance selection; scan approach is covered
+        # separately and must not subscribe to a real ROS sensor here.
+        self.robot.get_forward_approach_distance = Mock(return_value=0.0)
 
     def select(self, **kwargs):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -120,6 +137,70 @@ class ObjectNearTests(unittest.TestCase):
         self.objects['laptop'].insert(0, square(200, 200))
         self.select()
         self.assertTrue(self.selected_polygon().equals(Polygon(square(100, 120))))
+
+    def test_inspect_near_does_not_request_pose_or_move(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = self.robot.inspect_object_near('paper cup', 'laptop')
+        self.assertEqual(report['status'], 'selected')
+        self.robot._set_nav_curr_pose.assert_not_called()
+        self.robot._move_to_object_instance.assert_not_called()
+
+    def test_ambiguous_pair_does_not_request_pose(self):
+        self.objects['paper cup'].append(square(100, 140))
+        with self.assertRaisesRegex(RuntimeError, '不明確'):
+            self.select()
+        self.robot._set_nav_curr_pose.assert_not_called()
+
+    def test_raw_map_pipeline_automatically_selects_reference(self):
+        del self.robot._get_relation_candidates
+        positions = np.array([
+            [100, 120, 16], [100, 121, 16], [101, 120, 16],
+            [200, 200, 16], [200, 201, 16], [201, 200, 16],
+            [100, 130, 16], [100, 131, 16], [101, 130, 16]])
+        scores = np.zeros((9, 3))
+        scores[:3, 0] = 0.5
+        scores[3:, 1] = 0.5
+        self.robot.map.categories = ['paper cup', 'laptop', 'other']
+        self.robot.map.grid_pos = positions
+        self.robot.map.scores_mat = scores
+        self.robot.map.weight = np.full(9, 3)
+        self.objects['laptop'] = [square(200, 200), square(100, 130)]
+        self.assertEqual(self.select(), 'success')
+        self.assertEqual(self.robot.last_relation_search['ranked'][0]['reference'], 1)
+        self.robot.map.get_pos.assert_called_once_with('laptop')
+        self.assertTrue(self.selected_polygon().covers(Point(100, 120)))
+
+    def test_fully_contained_cup_is_excluded_before_nearest_selection(self):
+        self.objects['paper cup'].append(square(101, 131, size=4))
+        self.assertEqual(self.select(), 'success')
+        self.assertTrue(self.selected_polygon().equals(Polygon(square(100, 120))))
+
+    def test_large_cup_is_not_rejected_by_size(self):
+        self.objects['paper cup'] = [square(100, 110, size=12)]
+        self.assertEqual(self.select(), 'success')
+        self.assertGreater(self.selected_polygon().area*self.robot.map.cs**2, 0.3)
+
+    def test_default_distance_has_no_point_eight_meter_limit(self):
+        self.objects['paper cup'] = [square(100, 100)]
+        self.assertEqual(self.select(), 'success')
+        self.assertGreater(self.robot.last_relation_search['ranked'][0]['distance_m'], 0.8)
+
+    def test_close_but_unequal_distances_choose_nearest(self):
+        self.objects['paper cup'] = [square(100, 120), square(100, 141)]
+        self.assertEqual(self.select(), 'success')
+        self.assertTrue(self.selected_polygon().equals(Polygon(square(100, 120))))
+
+    def test_all_overlapping_targets_do_not_navigate(self):
+        self.objects['paper cup'] = [square(100, 130)]
+        with self.assertRaisesRegex(RuntimeError, '找不到'):
+            self.select()
+        self.robot._set_nav_curr_pose.assert_not_called()
+        self.robot._move_to_object_instance.assert_not_called()
+
+    def test_boundary_contact_without_area_overlap_is_allowed(self):
+        self.objects['paper cup'] = [square(100, 124)]
+        self.assertEqual(self.select(), 'success')
+        self.assertEqual(self.robot.last_relation_search['ranked'][0]['distance_m'], 0)
 
     def test_uses_boundary_distance_instead_of_center_distance(self):
         self.objects['laptop'] = [square(100, 130, size=80)]

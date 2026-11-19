@@ -852,6 +852,18 @@ class TracerLangRobot:
         self.face(name)
         self.turn(90)
 
+    def _side_navigation_behavior_tree(self):
+        """Resolve the installed tree selecting the side-only Nav2 profile."""
+        from ament_index_python.packages import get_package_share_directory
+
+        path = os.path.join(get_package_share_directory('path_planner_server'),
+                            'config', 'navigate_to_side.xml')
+        if not os.path.isfile(path):
+            raise RuntimeError(
+                "找不到左右停靠行為樹；請重新編譯 path_planner_server、source 工作區，"
+                "並重新啟動 navigation.launch.py。")
+        return path
+
     def _move_to_object_side(self, name: str, side: str,
                              clearance_m=None, search_distance_m=0.60,
                              longitudinal_search_m=0.30,
@@ -859,8 +871,9 @@ class TracerLangRobot:
         """Navigate to a collision-checked point on one side of an object.
 
         Left and right are defined from the robot's position while looking at
-        the selected object.  The goal yaw intentionally remains zero to keep
-        the same behavior as the previous move_to_left()/move_to_right().
+        the selected object. Arrival checks XY only, using a dedicated Nav2
+        controller without final-angle preference. Heading samples are planning
+        hints with oriented footprint checks, not required arrival headings.
         """
         import math
 
@@ -877,6 +890,7 @@ class TracerLangRobot:
                 or max_path_checks <= 0):
             raise ValueError("左右停靠搜尋參數無效。")
 
+        side_behavior_tree = self._side_navigation_behavior_tree()
         self._set_nav_curr_pose()
         curr = np.asarray(self.curr_pos_on_map, dtype=float).reshape(2)
         contours, centers, bbox_list = self.map.get_pos(name)
@@ -948,60 +962,68 @@ class TracerLangRobot:
                     or len(footprint) < 3
                     or not np.all(np.isfinite(footprint))):
                 raise ValueError("robot_footprint_m 格式無效。")
-            # Convert [row, col] direction to ROS map [x, y]. Goal yaw stays 0.
-            side_world = np.array([side_vector[1], -side_vector[0]])
-            robot_extent_m = max(0.0, -float(
-                np.min(footprint @ side_world)))
-        else:
-            robot_extent_m = self.between_robot_radius_m
 
-        base_distance_px = (object_extent_px
-                            + (robot_extent_m+clearance)/self.map.cs)
         costs, meta = self._read_global_costmap()
-        goal_yaw = 0.0
-        radial_steps = max(1, int(math.ceil(
-            search_distance_m/meta.resolution)))
+        radial_steps = max(1, int(math.ceil(search_distance_m/meta.resolution)))
         longitudinal_steps = max(1, int(math.ceil(
             longitudinal_search_m/meta.resolution)))
         radial_offsets = np.linspace(0.0, search_distance_m, radial_steps+1)
         longitudinal_offsets = np.linspace(
             -longitudinal_search_m, longitudinal_search_m,
             2*longitudinal_steps+1)
-
+        # Smac still needs a valid pose for planning. Try internal orientation
+        # hints instead of forcing every side goal to face map +X. Nav2's side
+        # goal checker accepts the final position regardless of final heading.
+        heading_hints = [math.atan2(math.sin(current_yaw+offset),
+                                   math.cos(current_yaw+offset))
+                         for offset in np.linspace(0, 2*math.pi, 8, endpoint=False)]
+        side_world = np.array([side_vector[1], -side_vector[0]])
         candidates = []
         seen = set()
         rejected_collision = 0
         rejected_map = 0
-        for radial_m in radial_offsets:
-            for longitudinal_m in longitudinal_offsets:
-                point = (center
-                         + side_vector*(base_distance_px+radial_m/self.map.cs)
-                         + view*(longitudinal_m/self.map.cs))
-                pos = tuple(int(value) for value in np.rint(point))
-                if pos in seen:
-                    continue
-                seen.add(pos)
-                if not all(0 <= value < self.map.gs for value in pos):
-                    rejected_map += 1
-                    continue
-                if footprint is not None:
-                    clear = self._footprint_goal_is_clear(
-                        pos, goal_yaw, costs, meta, footprint, clearance)
-                else:
-                    clear = self._costmap_goal_is_clear(
-                        pos, costs, meta, self.between_robot_radius_m,
-                        clearance, 252)
-                if not clear:
-                    rejected_collision += 1
-                    continue
-                score = radial_m + 0.5*abs(longitudinal_m)
-                candidates.append((score, pos, radial_m, longitudinal_m))
+        for goal_yaw in heading_hints:
+            if footprint is not None:
+                c, sn = math.cos(goal_yaw), math.sin(goal_yaw)
+                rotated = footprint @ np.array([[c, sn], [-sn, c]])
+                robot_extent_m = max(0.0, -float(np.min(rotated @ side_world)))
+            else:
+                robot_extent_m = self.between_robot_radius_m
+            base_distance_px = (object_extent_px
+                                + (robot_extent_m+clearance)/self.map.cs)
+            heading_change = abs(math.atan2(math.sin(goal_yaw-current_yaw),
+                                            math.cos(goal_yaw-current_yaw)))
+            for radial_m in radial_offsets:
+                for longitudinal_m in longitudinal_offsets:
+                    point = (center
+                             + side_vector*(base_distance_px+radial_m/self.map.cs)
+                             + view*(longitudinal_m/self.map.cs))
+                    pos = tuple(int(value) for value in np.rint(point))
+                    key = (pos, round(goal_yaw, 8))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if not all(0 <= value < self.map.gs for value in pos):
+                        rejected_map += 1
+                        continue
+                    if footprint is not None:
+                        clear = self._footprint_goal_is_clear(
+                            pos, goal_yaw, costs, meta, footprint, clearance)
+                    else:
+                        clear = self._costmap_goal_is_clear(
+                            pos, costs, meta, self.between_robot_radius_m,
+                            clearance, 252)
+                    if not clear:
+                        rejected_collision += 1
+                        continue
+                    score = radial_m + 0.5*abs(longitudinal_m) + 0.02*heading_change
+                    candidates.append((score, pos, goal_yaw, radial_m, longitudinal_m))
 
         side_label = "右側" if side == "right" else "左側"
         print(
             f"[{side_label}停靠搜尋] 物件中心={tuple(center)}，"
             f"ROS yaw={math.degrees(current_yaw):.1f}°，"
-            f"候選={len(seen)}，碰撞拒絕={rejected_collision}，"
+            f"候選位姿={len(seen)}，碰撞拒絕={rejected_collision}，"
             f"圖外拒絕={rejected_map}，合法={len(candidates)}",
             flush=True,
         )
@@ -1013,11 +1035,14 @@ class TracerLangRobot:
         candidates.sort(key=lambda item: item[0])
         start = self.current_world_pose
         planned = 0
-        for _, pos, radial_m, longitudinal_m in candidates:
+        for _, pos, goal_yaw, radial_m, longitudinal_m in candidates:
             if planned >= max_path_checks:
                 break
             planned += 1
             goal = self._make_goal(pos)
+            q = tf_transformations.quaternion_from_euler(0, 0, goal_yaw)
+            (goal.pose.orientation.x, goal.pose.orientation.y,
+             goal.pose.orientation.z, goal.pose.orientation.w) = q
             path = self.navigator.getPath(
                 start, goal, planner_id="GridBased", use_start=True)
             if path is None or not path.poses:
@@ -1049,10 +1074,10 @@ class TracerLangRobot:
             print(
                 f"[{side_label}採用] grid={pos}，map=({wx:.3f}, {wy:.3f})m，"
                 f"向外增加={radial_m:.2f}m，縱向偏移={longitudinal_m:.2f}m，"
-                "goal yaw=0.0°",
+                f"規劃參考 yaw={math.degrees(goal_yaw):.1f}°，抵達只檢查位置",
                 flush=True,
             )
-            return self._navigate_and_wait(goal)
+            return self._navigate_and_wait(goal, behavior_tree=side_behavior_tree)
 
         raise RuntimeError(
             f"{name} 的{side_label}前 {planned} 個安全候選點皆無可接受路徑；"
@@ -1382,63 +1407,7 @@ class TracerLangRobot:
             f"y=[{world[:, 1].min():.3f}, {world[:, 1].max():.3f}]m\n"
             f"  最近語意邊緣 map=({edge_world[0]:.3f}, {edge_world[1]:.3f})m，"
             f"目前中心至邊緣={distance:.3f}m", flush=True)
-        try:
-            self._publish_object_location_markers(info)
-        except Exception as exc:
-            # Diagnostic visualization must not change navigation decisions.
-            print(f"[VLMap 查詢] RViz 標記發布失敗：{exc}", flush=True)
         return info
-
-    def _publish_object_location_markers(self, info):
-        """Keep the latest selected contour available to late RViz subscribers."""
-        from geometry_msgs.msg import Point
-        from visualization_msgs.msg import Marker, MarkerArray
-        from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
-
-        node = getattr(self, "navigator", None)
-        if node is None:
-            node = getattr(self, "localization_node", None)
-        if node is None:
-            return
-        publisher = getattr(self, "_object_debug_publisher", None)
-        if publisher is None:
-            qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
-                             reliability=ReliabilityPolicy.RELIABLE)
-            publisher = node.create_publisher(MarkerArray, '/vlmaps/object_debug', qos)
-            self._object_debug_publisher = publisher
-
-        def point(xy, z=0.08):
-            return Point(x=float(xy[0]), y=float(xy[1]), z=float(z))
-
-        def marker(index, kind, color):
-            item = Marker()
-            item.header.frame_id = "map"
-            item.ns = "vlmap_selected_object"
-            item.id = index
-            item.type = kind
-            item.action = Marker.ADD
-            item.pose.orientation.w = 1.0
-            item.color.r, item.color.g, item.color.b = color
-            item.color.a = 1.0
-            return item
-
-        contour = marker(0, Marker.LINE_STRIP, (1.0, 0.1, 0.1))
-        contour.scale.x = 0.03
-        contour.points = [point(xy) for xy in info['contour_world']]
-        center = marker(1, Marker.SPHERE, (1.0, 1.0, 0.0))
-        center.pose.position = point(info['center_world'])
-        center.scale.x = center.scale.y = center.scale.z = 0.12
-        edge = marker(2, Marker.SPHERE, (0.0, 1.0, 1.0))
-        edge.pose.position = point(info['nearest_edge_world'])
-        edge.scale.x = edge.scale.y = edge.scale.z = 0.10
-        distance = marker(3, Marker.LINE_LIST, (0.2, 0.5, 1.0))
-        distance.scale.x = 0.02
-        distance.points = [point(info['robot_world']), point(info['nearest_edge_world'])]
-        label = marker(4, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0))
-        label.pose.position = point(info['center_world'], z=0.4)
-        label.scale.z = 0.16
-        label.text = f"{info['name']} [{info['instance_index']}] (VLMap)"
-        publisher.publish(MarkerArray(markers=[contour, center, edge, distance, label]))
 
     def inspect_object(self, name: str):
         """Inspect the same nearest instance as move_to_object, without moving."""
@@ -1496,59 +1465,165 @@ class TracerLangRobot:
         return self.drive_forward(distance)
         
 
-    def move_to_object_near(self, name: str, reference_name: str,
-                            near_distance_m: float = 0.8,
-                            safe_distance_m: float = 0.45,
-                            ambiguity_tolerance_m: float = 0.10,
-                            distance_tolerance_m: float = 0.10,
-                            robot_radius_m: float = None,
-                            clearance_m: float = 0.05,
-                            max_path_checks: int = 12,
-                            max_center_cost: int = 200):
-        """Navigate to the target instance closest to a reference category.
+    def inspect_object_near(self, name: str, reference_name: str,
+                            near_distance_m: float = None,
+                            ambiguity_tolerance_m: float = 0.0):
+        """Find the nearest non-overlapping raw component, without motion.
 
-        Near means minimum polygon distance in the 2-D map, in meters.
-        Rank each target by its nearest reference across all reference instances.
-        Reject missing matches or different targets whose scores are within
-        ambiguity_tolerance_m. Multiple references near one target are allowed.
-        Height, same-table membership and visibility are not inferred.
+        Keep whole raw 3-D connected components without cup-size, semantic
+        quality, observation-count or table-membership gates. Select the
+        reference with most raw category voxels (then largest core envelope).
+        For equally supported references, prefer the one with a nearer eligible
+        target. Reject positive-area target overlap with either its original
+        core envelope or associated processed reference contour. Boundary-only
+        contact is allowed. Distances are 2-D polygon gaps in metres.
+        None means no maximum search distance. Only exact target ties abort by
+        default; a caller can explicitly request a larger ambiguity tolerance.
         """
-        import math
-
-        if (not all(math.isfinite(value) for value in
-                    (near_distance_m, ambiguity_tolerance_m, self.map.cs))
-                or near_distance_m <= 0 or ambiguity_tolerance_m < 0
-                or self.map.cs <= 0):
+        if (not math.isfinite(ambiguity_tolerance_m) or ambiguity_tolerance_m < 0
+                or not math.isfinite(self.map.cs) or self.map.cs <= 0
+                or (near_distance_m is not None and
+                    (not math.isfinite(near_distance_m) or near_distance_m <= 0))):
             raise ValueError("near 距離、歧義容許值或地圖解析度無效。")
         if (not isinstance(name, str) or not isinstance(reference_name, str)
                 or not name.strip() or not reference_name.strip()
                 or name.strip().casefold() == reference_name.strip().casefold()):
             raise ValueError("目標與參考物件須為不同且非空的類別名稱。")
-        targets = self._get_object_instances(name)
-        references = self._get_object_instances(reference_name)
-        ranked = []
-        for index, (polygon, _, _) in enumerate(targets):
-            distance, reference_index = min(
-                (polygon.distance(reference[0]) * self.map.cs, ref_index)
-                for ref_index, reference in enumerate(references))
-            if distance <= near_distance_m:
-                ranked.append((distance, index, reference_index))
-        ranked.sort()
-        if not ranked:
+        candidates = self._get_relation_candidates(name, reference_name)
+        targets, references = candidates[name], candidates[reference_name]
+        if not targets or not references:
+            raise RuntimeError(f"找不到 {name} 或 {reference_name} 的原始語意區域；中止指令。")
+        processed = self._get_object_instances(reference_name)
+        # Associate each reference core with the display/legacy contour. This
+        # prevents small raw gaps inside a dilated laptop region from qualifying.
+        regions = {}
+        for ref in references:
+            _, item = max(enumerate(processed), key=lambda item:
+                          item[1][0].intersection(ref.polygon).area)
+            regions[ref.index] = ref.polygon.union(item[0])
+
+        def nearest_eligible_gap(ref):
+            region = regions[ref.index]
+            return min((target.polygon.distance(region)*self.map.cs
+                        for target in targets
+                        if target.polygon.intersection(region).area <= 1e-9),
+                       default=float('inf'))
+
+        reference = max(references, key=lambda ref: (
+            ref.voxel_count, ref.polygon.area, -nearest_eligible_gap(ref), -ref.index))
+        region = regions[reference.index]
+        print(f"[near 參考] {reference_name}[{reference.index}]，"
+              f"原始語意點={reference.voxel_count}；以最多原始點選定參考物件", flush=True)
+        rows, ranked = [], []
+        for target in targets:
+            intersection = target.polygon.intersection(region).area
+            overlap = float(intersection/target.polygon.area)
+            distance = float(target.polygon.distance(region)*self.map.cs)
+            reason = ('與參考物件區域重疊' if intersection > 1e-9 else
+                      '超出指定搜尋距離' if near_distance_m is not None and
+                      distance > near_distance_m + 1e-9 else '')
+            center = target.polygon.centroid
+            row = dict(index=target.index,
+                       center_map=list(self._grid_to_world((center.x, center.y))),
+                       voxel_count=target.voxel_count, span_m=list(target.span_m),
+                       overlap_fraction=overlap, distance_m=distance,
+                       accepted=not reason, reason=reason)
+            rows.append(row)
+            print(f"[near 候選] {name}[{target.index}] map={tuple(row['center_map'])}，"
+                  f"原始點={target.voxel_count}，重疊={overlap:.1%}，"
+                  f"區域間距={distance:.3f}m，{reason or '可選'}", flush=True)
+            if not reason:
+                ranked.append(dict(target=target.index, reference=reference.index,
+                                   distance_m=distance, overlap_fraction=overlap))
+        ranked.sort(key=lambda pair: (pair['distance_m'], pair['target']))
+        ambiguous = (len(ranked) > 1 and
+                     ranked[1]['distance_m']-ranked[0]['distance_m'] <=
+                     ambiguity_tolerance_m + 1e-9)
+        report = dict(name=name, reference_name=reference_name,
+                      selection_rule='nearest_nonoverlap',
+                      reference_index=reference.index,
+                      reference_voxel_count=reference.voxel_count,
+                      status='no_match' if not ranked else
+                             'ambiguous' if ambiguous else 'selected',
+                      candidates={name: rows}, ranked=ranked)
+        self.last_relation_search = report
+        return report
+
+    def _get_relation_candidates(self, name, reference_name):
+        from vlmaps.robot.relation_search import build_relation_candidates
+
+        categories = getattr(self.map, 'categories', None)
+        if not isinstance(categories, (list, tuple)):
+            raise RuntimeError("找不到原始語意類別，無法搜尋 near 候選；中止指令。")
+        candidates = build_relation_candidates(
+            self.map.grid_pos, self.map.scores_mat, list(categories),
+            self.map.weight, (name, reference_name), self.map.cs,
+            filter_candidates=False, infer_surfaces=False)
+        self._relation_candidates = candidates
+        return candidates
+
+    def move_to_object_near(self, name: str, reference_name: str,
+                            near_distance_m: float = None,
+                            safe_distance_m: float = 0.45,
+                            ambiguity_tolerance_m: float = 0.0,
+                            distance_tolerance_m: float = 0.10,
+                            robot_radius_m: float = None,
+                            clearance_m: float = 0.05,
+                            max_path_checks: int = 12,
+                            max_center_cost: int = 200):
+        """Dock at the nearest non-overlapping component of a reference.
+
+        Reference selection is automatic; target ranking uses distance only.
+        No maximum target size, quality scoring or same-table requirement.
+        Existing footprint, costmap, path and arrival checks remain mandatory.
+        """
+        report = self.inspect_object_near(name, reference_name, near_distance_m,
+                                          ambiguity_tolerance_m)
+        if report['status'] == 'no_match':
             raise RuntimeError(
-                f"找不到 {reference_name} 旁 {near_distance_m:.2f}m 內的 {name}；中止指令。")
-        if (len(ranked) > 1 and
-                ranked[1][0] - ranked[0][0] <= ambiguity_tolerance_m):
+                f"找不到與 {reference_name} 不重疊且符合搜尋距離的 {name}；"
+                "請查看 [near 候選]；中止指令。")
+        if report['status'] == 'ambiguous':
             raise RuntimeError(
-                f"{reference_name} 旁有多個距離相近的 {name}，目標不明確；中止指令。")
-        distance, index, reference_index = ranked[0]
-        print(f"near: 選定 {name}[{index}]，參考 {reference_name}[{reference_index}]，"
-              f"物件間距離={distance:.3f}m", flush=True)
+                f"{reference_name} 旁有多個不重疊且距離相同或相近的 {name}，"
+                "目標不明確；中止指令。")
+        pair = report['ranked'][0]
+        targets = self._relation_candidates[name]
+        selected = next(item for item in targets if item.index == pair['target'])
+        print(f"near: 選定 {name}[{selected.index}]，"
+              f"參考 {reference_name}[{pair['reference']}]，"
+              f"區域間距={pair['distance_m']:.3f}m，重疊=0%", flush=True)
         self._set_nav_curr_pose()
-        self._report_object_location(name, targets[index][0], index, len(targets))
-        return self._move_to_object_instance(
-            name, targets[index][0], safe_distance_m, distance_tolerance_m,
-            robot_radius_m, clearance_m, max_path_checks, max_center_cost)
+        self._report_object_location(name, selected.polygon, selected.index, len(targets))
+        
+        # 第一段：由 Nav2 導航到選定的停靠點附近。
+        result = self._move_to_object_instance(
+            name,
+            selected.polygon,
+            safe_distance_m,
+            distance_tolerance_m,
+            robot_radius_m,
+            clearance_m,
+            max_path_checks,
+            max_center_cost,
+            verify_arrival_distance=False, # 因為第一項是 False，就不會因為這段「語意距離不符合」而報錯，會繼續讀取 scan、取得 distance，再決定是否直行
+        )
+
+        # 第二段：讀取 scan，計算車頭還能向前多少。
+        distance = self.get_forward_approach_distance(
+            threshold_m=0.15,
+            front_offset_m=0.25,
+            half_width_m=0.25,
+        )
+
+        print(f"[最後靠近] 計算前進距離：{distance:.3f}m", flush=True)
+
+        # 已經足夠近，就不前進。
+        if distance <= 0.0:
+            return result
+
+        # 第三段：使用既有 drive_forward() 執行固定距離直行。
+        return self.drive_forward(distance)
 
     def _move_to_object_instance(self, name: str, contour, safe_distance_m: float = 0.45,
                                  distance_tolerance_m: float = 0.10,
