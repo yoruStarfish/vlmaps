@@ -189,11 +189,12 @@ class Map:
         binary_map = cv2.resize(binary_map.astype(float), (w * 2, h * 2))
         binary_map = gaussian_filter((binary_map).astype(float), sigma=gaussian_sigma, truncate=3)
         binary_map = (binary_map > 0.5).astype(np.uint8)
-        binary_map = binary_dilation(
-            binary_map,
-            structure=np.ones((3, 3)),
-            iterations=dilate_iter * 2,
-        )
+        if dilate_iter > 0:
+            binary_map = binary_dilation(
+                binary_map,
+                structure=np.ones((3, 3)),
+                iterations=dilate_iter * 2,
+            )
         binary_map = cv2.resize(binary_map.astype(float), (w, h))
         return binary_map
 

@@ -22,7 +22,7 @@ from omegaconf import DictConfig, OmegaConf
 from scipy.ndimage import binary_closing, binary_dilation, gaussian_filter
 import torch
 
-base_dir = os.path.expanduser('~/vlmaps_ws')
+base_dir = os.path.expanduser('/workspace')
 vlmaps_src_dir = os.path.join(base_dir, 'vlmapsSrc')
 
 
@@ -292,7 +292,7 @@ class VLMapTracer(Map):
     
 if __name__ == "__main__":
     # Example usage
-    map_config = OmegaConf.load("vlmapsSrc/config/map_config/vlmaps_tracer.yaml")
+    map_config = OmegaConf.load("/workspace/vlmapsSrc/config/map_config/vlmaps_tracer.yaml")
     data_dir = os.path.join(base_dir, "dataset")
     vlmap_tracer = VLMapTracer(map_config, data_dir)
     
@@ -310,7 +310,7 @@ if __name__ == "__main__":
         potential_obstacle_names=map_config.potential_obstacle_names,
         obstacle_names=map_config.obstacle_names
     )
-    cv2.imwrite("debug_obstacle_map.png", (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255))
+    cv2.imwrite("debug_obstacle_map_no_dilate.png", (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255))
     
     # 4. 初始化 AI 模型與搜尋清單
     vlmap_tracer._init_clip()
