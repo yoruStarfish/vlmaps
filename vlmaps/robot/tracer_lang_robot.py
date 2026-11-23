@@ -623,8 +623,9 @@ class TracerLangRobot:
                 "車身前方通道沒有有效障礙物回波；不可把 inf/缺測當成可前進距離。")
         return max(0.0, float(np.min(xs[in_front])) - front_offset_m)
 
-    def get_forward_approach_distance(self, threshold_m: float,
-                                      front_offset_m=None, half_width_m=None,
+    def get_forward_approach_distance(self, threshold_m: float, # 希望車頭與障礙物最後保留 15 公分
+                                      front_offset_m=None, # base_link 原點到車頭最前緣為 25 公分
+                                      half_width_m=None, # 檢查車身中心線左右各 25 公分的範圍
                                       scan_topic="/scan", timeout_s=3.0,
                                       max_scan_age_s=0.5):
         """Read one fresh scan and return max(front_gap - threshold_m, 0).
@@ -1446,6 +1447,7 @@ class TracerLangRobot:
             max_path_checks,
             max_center_cost,
             verify_arrival_distance=False, # 因為第一項是 False，就不會因為這段「語意距離不符合」而報錯，會繼續讀取 scan、取得 distance，再決定是否直行
+            max_search_distance_m=1.20,
         )
 
         # 第二段：讀取 scan，計算車頭還能向前多少。
@@ -1576,6 +1578,7 @@ class TracerLangRobot:
         Reference selection is automatic; target ranking uses distance only.
         No maximum target size, quality scoring or same-table requirement.
         Existing footprint, costmap, path and arrival checks remain mandatory.
+        Align to the actual submitted goal yaw before reading scan or driving.
         """
         report = self.inspect_object_near(name, reference_name, near_distance_m,
                                           ambiguity_tolerance_m)
@@ -1596,24 +1599,94 @@ class TracerLangRobot:
         self._set_nav_curr_pose()
         self._report_object_location(name, selected.polygon, selected.index, len(targets))
         
-        # 第一段：由 Nav2 導航到選定的停靠點附近。
-        result = self._move_to_object_instance(
-            name,
-            selected.polygon,
-            safe_distance_m,
-            distance_tolerance_m,
-            robot_radius_m,
-            clearance_m,
-            max_path_checks,
-            max_center_cost,
-            verify_arrival_distance=False, # 因為第一項是 False，就不會因為這段「語意距離不符合」而報錯，會繼續讀取 scan、取得 distance，再決定是否直行
-        )
+        # 第一段：記錄這次真正送出的 goal 朝向。停靠函式只回傳任務結果；
+        # 在本次呼叫內攔記，不改共用函式，也不從抵達位置重算另一個方向。
+        target_yaw = None
+        navigate = self._navigate_and_wait
+        had_local_navigate = '_navigate_and_wait' in self.__dict__
+        local_navigate = self.__dict__.get('_navigate_and_wait')
 
-        # 第二段：讀取 scan，計算車頭還能向前多少。
+        def remember_goal(goal, *args, **kwargs):
+            nonlocal target_yaw
+            q = goal.pose.orientation
+            quaternion = (q.x, q.y, q.z, q.w)
+            if (not all(math.isfinite(v) for v in quaternion)
+                    or sum(v*v for v in quaternion) < 1e-12):
+                raise RuntimeError("停靠目標朝向無效；中止指令。")
+            target_yaw = tf_transformations.euler_from_quaternion(quaternion)[2]
+            return navigate(goal, *args, **kwargs)
+
+        self._navigate_and_wait = remember_goal
+        try:
+            result = self._move_to_object_instance(
+                name,
+                selected.polygon,
+                safe_distance_m,
+                distance_tolerance_m,
+                robot_radius_m,
+                clearance_m,
+                max_path_checks,
+                max_center_cost,
+                verify_arrival_distance=False,
+            )
+        finally:
+            if had_local_navigate:
+                self._navigate_and_wait = local_navigate
+            else:
+                del self._navigate_and_wait
+
+        if target_yaw is None:
+            raise RuntimeError("未取得這次停靠目標的朝向；中止後續直行。")
+
+        # 第二段：對齊原 goal 朝向，再讀 scan。使用最新定位檢查旋轉掃過
+        # 的車身範圍；沒有足夠旋轉空間時，不繼續旋轉或直行。
+        self._set_nav_curr_pose()
+        current_yaw = math.radians(self.curr_ang_deg_on_map)
+        error = math.atan2(math.sin(target_yaw-current_yaw),
+                           math.cos(target_yaw-current_yaw))
+        tolerance_deg = 5.0
+        print(f"[停靠朝向對齊] 目標={math.degrees(target_yaw):.2f}°，"
+              f"目前={math.degrees(current_yaw):.2f}°，"
+              f"誤差={math.degrees(error):+.2f}°（正=左轉，負=右轉）", flush=True)
+        if abs(error) > math.radians(tolerance_deg):
+            costs, meta = self._read_global_costmap()
+            p = self.current_world_pose.pose.position
+            pos = (self.map.gs/2-p.y/self.map.cs,
+                   self.map.gs/2+p.x/self.map.cs)
+            footprint = (getattr(self, 'robot_footprint_m', None)
+                         if robot_radius_m is None else None)
+            if footprint is not None:
+                steps = max(1, int(math.ceil(abs(error)/math.radians(5))))
+                clear = all(self._footprint_goal_is_clear(
+                    pos, angle, costs, meta, footprint, clearance_m)
+                    for angle in np.linspace(current_yaw, current_yaw+error, steps+1))
+            else:
+                radius = 0.4 if robot_radius_m is None else robot_radius_m
+                clear = self._costmap_goal_is_clear(
+                    pos, costs, meta, radius, clearance_m, max_center_cost)
+            if not clear:
+                raise RuntimeError("目前位置沒有安全的朝向對齊空間；中止後續直行。")
+            rotation_result = self._rotate_to_yaw(
+                target_yaw, timeout_s=30.0, max_wz=0.20,
+                yaw_tolerance_deg=tolerance_deg)
+            if rotation_result != TaskResult.SUCCEEDED:
+                raise RuntimeError("停靠朝向對齊未成功；中止後續直行。")
+            self._set_nav_curr_pose()
+
+        aligned_yaw = math.radians(self.curr_ang_deg_on_map)
+        remaining = math.atan2(math.sin(target_yaw-aligned_yaw),
+                               math.cos(target_yaw-aligned_yaw))
+        if abs(remaining) > math.radians(tolerance_deg) + 1e-9:
+            raise RuntimeError("停靠朝向仍未對齊至 5° 內；中止後續直行。")
+        print(f"[停靠朝向對齊完成] 目前={self.curr_ang_deg_on_map:.2f}°，"
+              f"目標={math.degrees(target_yaw):.2f}°，"
+              f"剩餘誤差={math.degrees(remaining):+.2f}°", flush=True)
+
+        # 第三段：轉向完成後重新讀取 scan，計算車頭還能向前多少。
         distance = self.get_forward_approach_distance(
-            threshold_m=0.15,
+            threshold_m=0.25,
             front_offset_m=0.25,
-            half_width_m=0.25,
+            half_width_m=0.30,
         )
 
         print(f"[最後靠近] 計算前進距離：{distance:.3f}m", flush=True)
@@ -1622,7 +1695,7 @@ class TracerLangRobot:
         if distance <= 0.0:
             return result
 
-        # 第三段：使用既有 drive_forward() 執行固定距離直行。
+        # 第四段：使用既有 drive_forward() 執行固定距離直行。
         return self.drive_forward(distance)
 
     def _move_to_object_instance(self, name: str, contour, safe_distance_m: float = 0.45,
@@ -1631,7 +1704,8 @@ class TracerLangRobot:
                                  clearance_m: float = 0.05,
                                  max_path_checks: int = 12,
                                  max_center_cost: int = 200,
-                                 verify_arrival_distance: bool = True):
+                                 verify_arrival_distance: bool = True,
+                                 max_search_distance_m: float = None):
         """Navigate to a fixed Shapely polygon without reselecting its category.
 
         Distance is robot/base center to the nearest semantic object edge,
@@ -1640,6 +1714,8 @@ class TracerLangRobot:
         An explicit robot_radius_m overrides it with an enclosing disk; without
         a configured footprint, retain the conservative 0.40m disk fallback.
         VLMap grid and ROS map must be aligned as in _grid_to_world().
+        Optional outward search runs only after the current search has no
+        usable goal; navigation or arrival failures are never retried here.
         """
         import math
         from shapely.geometry import Point
@@ -1654,6 +1730,26 @@ class TracerLangRobot:
                 or not isinstance(max_path_checks, int) or max_path_checks <= 0
                 or not 0 <= max_center_cost < 253):
             raise ValueError("停靠距離、容許誤差或安全參數無效。")
+        if max_search_distance_m is not None and (
+                not math.isfinite(max_search_distance_m) or max_search_distance_m <= 0):
+            raise ValueError("向外搜尋距離上限必須為正有限值。")
+
+        def retry_farther(message):
+            if (max_search_distance_m is None
+                    or safe_distance_m >= max_search_distance_m - 1e-9):
+                raise RuntimeError(message)
+            next_distance = min(round(safe_distance_m + 0.10, 10),
+                                max_search_distance_m)
+            print(f"[停靠向外搜尋] {name} 在 {safe_distance_m:.2f}m "
+                  f"找不到可用目標，改試 {next_distance:.2f}m"
+                  f"（上限 {max_search_distance_m:.2f}m）", flush=True)
+            return self._move_to_object_instance(
+                name, contour, next_distance, distance_tolerance_m,
+                None if footprint is not None else robot_radius_m,
+                clearance_m, max_path_checks, max_center_cost,
+                verify_arrival_distance=verify_arrival_distance,
+                max_search_distance_m=max_search_distance_m)
+
         # Preserve this exact semantic instance throughout planning and arrival.
         def nearest_edge(position):
             point = Point(float(position[0]), float(position[1]))
@@ -1749,7 +1845,7 @@ class TracerLangRobot:
             f"合格={len(candidates)}，最多檢查路徑={max_path_checks}")
         print(diagnostics, flush=True)
         if not candidates:
-            raise RuntimeError(f"找不到 {name} 外 {safe_distance_m:.2f}±"
+            return retry_farther(f"找不到 {name} 外 {safe_distance_m:.2f}±"
                                f"{distance_tolerance_m:.2f}m 的安全停靠點；"
                                "距離為車身中心至物件邊緣，請查看 [停靠搜尋] 統計；中止指令。")
         candidates.sort(key=lambda item: item[0])
@@ -1815,7 +1911,7 @@ class TracerLangRobot:
                                    f"{safe_distance_m:.2f}±{distance_tolerance_m:.2f}m；"
                                    "中止後續動作。請檢查 Nav2 goal tolerance 與定位。")
             return result
-        raise RuntimeError(f"前 {min(len(candidates), max_path_checks)} 個候選點"
+        return retry_farther(f"前 {min(len(candidates), max_path_checks)} 個候選點"
                            "皆無可接受路徑；中止指令。可增加 max_path_checks。")
 
     def move_forward(self, meters: float):

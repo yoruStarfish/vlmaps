@@ -343,6 +343,56 @@ class ObjectNearTests(unittest.TestCase):
             self.dock_at_wall()
         self.robot._navigate_and_wait.assert_not_called()
 
+    def test_outward_search_keeps_original_reachable_goal(self):
+        self.prepare_wall_navigation()
+        self.assertEqual(self.dock_at_wall(), 'success')
+        original_goal = self.robot._navigate_and_wait.call_args.args[0]
+        original_checks = self.robot.navigator.getPath.call_count
+        self.setUp()
+        self.prepare_wall_navigation()
+        self.assertEqual(self.dock_at_wall(max_search_distance_m=1.2), 'success')
+        self.assertEqual(self.robot._navigate_and_wait.call_args.args[0], original_goal)
+        self.assertEqual(self.robot.navigator.getPath.call_count, original_checks)
+
+    def test_outward_search_finds_point_outside_table(self):
+        self.prepare_wall_navigation()
+        # The semantic object is 0.50m inside the table's obstacle boundary.
+        self.costs[:, 208:] = 254
+        self.assertEqual(self.dock_at_wall(max_search_distance_m=1.2), 'success')
+        self.robot._navigate_and_wait.assert_called_once()
+        p = self.robot._navigate_and_wait.call_args.args[0].pose.position
+        self.assertLess(p.x, 0.4 - 0.25 - 0.05)
+        distance = self.wall_object.distance(Point(200-p.y/0.05, 200+p.x/0.05))*0.05
+        self.assertGreater(distance, 0.4)
+
+    def test_outward_search_retries_when_original_paths_unavailable(self):
+        self.prepare_wall_navigation()
+        original_get_path = self.robot.navigator.getPath.side_effect
+
+        def get_path(start, goal, **kwargs):
+            p = goal.pose.position
+            distance = self.wall_object.distance(Point(200-p.y/0.05, 200+p.x/0.05))*0.05
+            return original_get_path(start, goal, **kwargs) if distance > 0.5 else None
+
+        self.robot.navigator.getPath.side_effect = get_path
+        self.assertEqual(self.dock_at_wall(max_search_distance_m=1.2), 'success')
+        self.robot._navigate_and_wait.assert_called_once()
+
+    def test_outward_search_stops_at_limit_without_navigation(self):
+        self.prepare_wall_navigation()
+        self.costs[:] = 201
+        with self.assertRaisesRegex(RuntimeError, '1.20±0.10m'):
+            self.dock_at_wall(max_search_distance_m=1.2)
+        self.robot.navigator.getPath.assert_not_called()
+        self.robot._navigate_and_wait.assert_not_called()
+
+    def test_outward_search_does_not_retry_navigation_failure(self):
+        self.prepare_wall_navigation()
+        self.robot._navigate_and_wait.side_effect = RuntimeError('navigation failed')
+        with self.assertRaisesRegex(RuntimeError, 'navigation failed'):
+            self.dock_at_wall(max_search_distance_m=1.2)
+        self.robot._navigate_and_wait.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()
