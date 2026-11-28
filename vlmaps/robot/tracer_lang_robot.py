@@ -18,6 +18,8 @@ from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 from rclpy.duration import Duration
 from tf2_geometry_msgs import do_transform_pose
 from rclpy.node import Node
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.logging import get_logger
 from rclpy.time import Time
 import time
@@ -26,6 +28,7 @@ import tf_transformations
 import os
 import cv2
 from sensor_msgs.msg import Image
+from nav_msgs.msg import Odometry
 from vlmaps.map.vlmap_tracer import VLMapTracer
 
 
@@ -703,8 +706,9 @@ class TracerLangRobot:
         finally:
             node.destroy_subscription(subscription)
 
+    # 暫停使用：以下保留里程計回授 /cmd_vel_nav 版本，整段註解供之後比對。
     def drive_forward(self, distance_m):
-        """Drive for distance/speed seconds without TF or odometry feedback."""
+        """Drive through Nav2's velocity chain, stopping on measured odom travel."""
         if not math.isfinite(distance_m) or distance_m < 0:
             raise ValueError('前進距離必須為非負有限值')
         speed = self.fixed_corridor_speed_mps
@@ -716,33 +720,190 @@ class TracerLangRobot:
         if not math.isfinite(duration) or duration > timeout:
             raise ValueError('所需直行時間超過 fixed_corridor_motion_timeout_s')
         if self.navigator is None or not self.navigator.isTaskComplete():
-            raise RuntimeError('Nav2 尚未完成，禁止開始定時直行。')
-        self.navigator.get_logger().info(
-            f'定時直行：距離 {distance_m:.3f} m / 速度 {speed:.3f} m/s'
-            f' = {duration:.2f} 秒（不使用 TF，距離為估計值）')
-        publisher = self.navigator.create_publisher(Twist, '/cmd_vel_filtered', 10)
-        twist = Twist()
-        twist.linear.x = speed
-        start = time.monotonic()
+            raise RuntimeError('Nav2 尚未完成，禁止開始里程計直行。')
+        if distance_m == 0:
+            return TaskResult.SUCCEEDED
+    
+        node = self.navigator
+        latest = [None]
+        odom_problem = ['尚未收到 odom']
+    
+        def receive_odom(message):
+            latest[0] = (time.monotonic(), message)
+    
+        def odom_pose():
+            if latest[0] is None:
+                odom_problem[0] = '尚未收到 odom'
+                return None
+            received, message = latest[0]
+            stamp = message.header.stamp.sec + message.header.stamp.nanosec / 1e9
+            age = node.get_clock().now().nanoseconds / 1e9 - stamp
+            if message.header.frame_id != 'odom':
+                odom_problem[0] = f'odom frame={message.header.frame_id!r}'
+                return None
+            if stamp <= 0 or not -0.1 <= age <= 0.5:
+                odom_problem[0] = f'odom 時間戳 age={age:.3f}s'
+                return None
+            if time.monotonic() - received > 0.5:
+                odom_problem[0] = '超過 0.5 秒沒有 odom 回呼'
+                return None
+            p, q = message.pose.pose.position, message.pose.pose.orientation
+            vx, wz = message.twist.twist.linear.x, message.twist.twist.angular.z
+            values = (p.x, p.y, q.x, q.y, q.z, q.w, vx, wz)
+            if not all(math.isfinite(v) for v in values):
+                odom_problem[0] = 'odom 含非有限數值'
+                return None
+            quaternion = np.asarray([q.x, q.y, q.z, q.w])
+            norm = np.linalg.norm(quaternion)
+            if norm < 1e-6:
+                odom_problem[0] = 'odom 朝向四元數無效'
+                return None
+            yaw = tf_transformations.euler_from_quaternion(quaternion / norm)[2]
+            odom_problem[0] = 'odom 有效'
+            return p.x, p.y, yaw, vx, wz
+    
+        # A busy navigator's single spin_once can leave 50Hz odom queued behind
+        # action feedback. Use a dedicated executor and retain only the latest
+        # sample instead of consuming an old ten-message queue at 20Hz.
+        odom_node = Node('forward_odom_feedback', context=node.context,
+                         use_global_arguments=False, enable_rosout=False)
+        odom_executor = SingleThreadedExecutor(context=node.context)
+        publisher = None
         try:
+            odom_executor.add_node(odom_node)
+            odom_node.create_subscription(
+                Odometry, '/odom', receive_odom,
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+            # Only this source drives cmd_vel_nav after the completed Nav2 task.
+            # Downstream smoother/filter keep receiving commands, so their
+            # timeout zeros cannot race a direct cmd_vel_filtered publisher.
+            publisher = node.create_publisher(Twist, '/cmd_vel_nav', 10)
+            ready_deadline = time.monotonic() + 3.0
+            start_pose = None
+            while rclpy.ok() and time.monotonic() < ready_deadline:
+                if not node.isTaskComplete():
+                    raise RuntimeError('Nav2 已重新啟動導航，中止直行交接。')
+                publisher.publish(Twist())
+                odom_executor.spin_once(timeout_sec=0.01)
+                pose = odom_pose()
+                if (publisher.get_subscription_count() > 0 and pose is not None
+                        and abs(pose[3]) <= 0.01 and abs(pose[4]) <= 0.05):
+                    start_pose = pose
+                    break
+                time.sleep(0.04)
+            if start_pose is None:
+                raise RuntimeError('直行交接失敗：速度鏈未連接、odom 無效或底盤尚未停止。'
+                                   f'（{odom_problem[0]}）')
+    
+            start_x, start_y, start_yaw = start_pose[:3]
+            start = last_progress = time.monotonic()
+            best_progress = 0.0
+            odom_wait_start = None
+            motion_timeout = min(timeout, max(5.0, 2.0 * duration + 3.0))
+            node.get_logger().info(
+                f'里程計直行：目標 {distance_m:.3f} m，速度上限 {speed:.3f} m/s，'
+                '經 /cmd_vel_nav，抵達容差 0.010 m')
             while rclpy.ok():
-                elapsed = time.monotonic() - start
-                if elapsed >= duration:
-                    self.navigator.get_logger().info('定時直行結束')
+                if not node.isTaskComplete():
+                    raise RuntimeError('Nav2 已重新啟動導航，中止里程計直行。')
+                odom_executor.spin_once(timeout_sec=0.01)
+                pose = odom_pose()
+                if pose is None:
+                    publisher.publish(Twist())
+                    now = time.monotonic()
+                    if odom_wait_start is None:
+                        odom_wait_start = now
+                        node.get_logger().warning(
+                            f'直行暫停，等待有效 odom：{odom_problem[0]}')
+                    if now - odom_wait_start >= 2.0:
+                        raise RuntimeError('直行等待有效 odom 超過 2 秒，已停止。'
+                                           f'（{odom_problem[0]}）')
+                    time.sleep(0.04)
+                    continue
+                if odom_wait_start is not None:
+                    node.get_logger().info('odom 已恢復，繼續里程計直行。')
+                    odom_wait_start = None
+                    last_progress = time.monotonic()
+                x, y, yaw = pose[:3]
+                travel = ((x - start_x) * math.cos(start_yaw)
+                          + (y - start_y) * math.sin(start_yaw))
+                heading_error = math.atan2(math.sin(yaw - start_yaw),
+                                           math.cos(yaw - start_yaw))
+                if abs(heading_error) > math.radians(15.0):
+                    raise RuntimeError('直行偏轉超過 15°，已停止。')
+                remaining = distance_m - travel
+                if remaining <= 0.01:
+                    node.get_logger().info(f'里程計直行結束：前進 {travel:.3f} m')
                     return TaskResult.SUCCEEDED
-                if elapsed >= timeout:
-                    raise RuntimeError('定時直行超時')
+                now = time.monotonic()
+                if now - start >= motion_timeout:
+                    raise RuntimeError('里程計直行超時，已停止。')
+                if travel >= best_progress + 0.01:
+                    best_progress, last_progress = travel, now
+                elif now - last_progress >= 3.0:
+                    raise RuntimeError('里程計直行 3 秒沒有進展，已停止。')
+                twist = Twist()
+                twist.linear.x = min(speed, max(0.03, remaining))
                 publisher.publish(twist)
-                time.sleep(min(0.05, duration - elapsed, timeout - elapsed))
+                time.sleep(0.04)
             raise RuntimeError('ROS 已關閉，直行中止')
         finally:
             try:
-                if rclpy.ok():
+                if publisher is not None and rclpy.ok():
                     for _ in range(5):
                         publisher.publish(Twist())
                         time.sleep(0.02)
             finally:
-                self.navigator.destroy_publisher(publisher)
+                try:
+                    if publisher is not None:
+                        node.destroy_publisher(publisher)
+                finally:
+                    try:
+                        odom_executor.shutdown()
+                    finally:
+                        odom_node.destroy_node()
+
+    # 目前使用：恢復先前 /cmd_vel_filtered 的定時直行版本。
+    # def drive_forward(self, distance_m):
+    #     """Drive for distance/speed seconds without TF or odometry feedback."""
+    #     if not math.isfinite(distance_m) or distance_m < 0:
+    #         raise ValueError('前進距離必須為非負有限值')
+    #     speed = self.fixed_corridor_speed_mps
+    #     timeout = self.fixed_corridor_motion_timeout_s
+    #     if (not all(math.isfinite(value) for value in (speed, timeout))
+    #             or speed <= 0 or timeout <= 0):
+    #         raise ValueError('直行速度與逾時必須為正有限值')
+    #     duration = distance_m / speed
+    #     if not math.isfinite(duration) or duration > timeout:
+    #         raise ValueError('所需直行時間超過 fixed_corridor_motion_timeout_s')
+    #     if self.navigator is None or not self.navigator.isTaskComplete():
+    #         raise RuntimeError('Nav2 尚未完成，禁止開始定時直行。')
+    #     self.navigator.get_logger().info(
+    #         f'定時直行：距離 {distance_m:.3f} m / 速度 {speed:.3f} m/s'
+    #         f' = {duration:.2f} 秒（不使用 TF，距離為估計值）')
+    #     publisher = self.navigator.create_publisher(Twist, '/cmd_vel_filtered', 10)
+    #     twist = Twist()
+    #     twist.linear.x = speed
+    #     start = time.monotonic()
+    #     try:
+    #         while rclpy.ok():
+    #             elapsed = time.monotonic() - start
+    #             if elapsed >= duration:
+    #                 self.navigator.get_logger().info('定時直行結束')
+    #                 return TaskResult.SUCCEEDED
+    #             if elapsed >= timeout:
+    #                 raise RuntimeError('定時直行超時')
+    #             publisher.publish(twist)
+    #             time.sleep(min(0.05, duration - elapsed, timeout - elapsed))
+    #         raise RuntimeError('ROS 已關閉，直行中止')
+    #     finally:
+    #         try:
+    #             if rclpy.ok():
+    #                 for _ in range(5):
+    #                     publisher.publish(Twist())
+    #                     time.sleep(0.02)
+    #         finally:
+    #             self.navigator.destroy_publisher(publisher)
 
     def _move_between_via_fixed_entry(self, name_a, name_b):
         """Reach A with its configured quaternion, then drive the A-B distance.
@@ -1451,20 +1612,21 @@ class TracerLangRobot:
         )
 
         # 第二段：讀取 scan，計算車頭還能向前多少。
-        distance = self.get_forward_approach_distance(
-            threshold_m=0.15,
-            front_offset_m=0.25,
-            half_width_m=0.25,
-        )
+        # distance = self.get_forward_approach_distance(
+        #     threshold_m=0.15,
+        #     front_offset_m=0.25,
+        #     half_width_m=0.25,
+        # )
 
-        print(f"[最後靠近] 計算前進距離：{distance:.3f}m", flush=True)
+        # print(f"[最後靠近] 計算前進距離：{distance:.3f}m", flush=True)
 
-        # 已經足夠近，就不前進。
-        if distance <= 0.0:
-            return result
+        # # 已經足夠近，就不前進。
+        # if distance <= 0.0:
+        #     return result
 
         # 第三段：使用既有 drive_forward() 執行固定距離直行。
-        return self.drive_forward(distance)
+        # return self.drive_forward(distance)
+        return result
         
 
     def inspect_object_near(self, name: str, reference_name: str,
@@ -1579,6 +1741,8 @@ class TracerLangRobot:
         No maximum target size, quality scoring or same-table requirement.
         Existing footprint, costmap, path and arrival checks remain mandatory.
         Align to the actual submitted goal yaw before reading scan or driving.
+        If optional alignment fails after navigation, measure a fresh scan and
+        approach along the current heading while pose/task state remain valid.
         """
         report = self.inspect_object_near(name, reference_name, near_distance_m,
                                           ambiguity_tolerance_m)
@@ -1638,8 +1802,27 @@ class TracerLangRobot:
         if target_yaw is None:
             raise RuntimeError("未取得這次停靠目標的朝向；中止後續直行。")
 
+        self.last_near_alignment = dict(status='pending',
+                                        target_yaw_deg=math.degrees(target_yaw))
+
+        def note_alignment_failure(reason):
+            # Alignment is optional; localization and task completion are not.
+            # Measure again in the CURRENT body frame before any forward move.
+            if not rclpy.ok():
+                raise RuntimeError("ROS 已停止；中止後續任務。")
+            if self.navigator is None or not self.navigator.isTaskComplete():
+                raise RuntimeError("導航尚未結束；禁止繼續後續任務。")
+            self._set_nav_curr_pose()  # Failure here remains fatal.
+            self.last_near_alignment.update(
+                status='unaligned', reason=str(reason),
+                actual_yaw_deg=float(self.curr_ang_deg_on_map))
+            message = (f"[停靠朝向未完成] {reason}；目前朝向={self.curr_ang_deg_on_map:.2f}°，"
+                       "改以目前朝向重新讀取 scan，依新距離執行最後靠近。")
+            print(message, flush=True)
+            self.navigator.get_logger().warning(message)
+
         # 第二段：對齊原 goal 朝向，再讀 scan。使用最新定位檢查旋轉掃過
-        # 的車身範圍；沒有足夠旋轉空間時，不繼續旋轉或直行。
+        # 的車身範圍；沒有足夠旋轉空間時略過旋轉，仍重新量測前方距離。
         self._set_nav_curr_pose()
         current_yaw = math.radians(self.curr_ang_deg_on_map)
         error = math.atan2(math.sin(target_yaw-current_yaw),
@@ -1665,26 +1848,38 @@ class TracerLangRobot:
                 clear = self._costmap_goal_is_clear(
                     pos, costs, meta, radius, clearance_m, max_center_cost)
             if not clear:
-                raise RuntimeError("目前位置沒有安全的朝向對齊空間；中止後續直行。")
-            rotation_result = self._rotate_to_yaw(
-                target_yaw, timeout_s=30.0, max_wz=0.20,
-                yaw_tolerance_deg=tolerance_deg)
-            if rotation_result != TaskResult.SUCCEEDED:
-                raise RuntimeError("停靠朝向對齊未成功；中止後續直行。")
-            self._set_nav_curr_pose()
+                note_alignment_failure("目前位置沒有安全的朝向對齊空間")
+            else:
+                try:
+                    rotation_result = self._rotate_to_yaw(
+                        target_yaw, timeout_s=30.0, max_wz=0.20,
+                        yaw_tolerance_deg=tolerance_deg)
+                except RuntimeError as exc:
+                    # The helper publishes stop in its finally block. A fresh
+                    # pose/task check is still required before continuing.
+                    note_alignment_failure(f"旋轉未完成：{exc}")
+                else:
+                    if rotation_result != TaskResult.SUCCEEDED:
+                        note_alignment_failure("停靠朝向對齊未成功")
+                    else:
+                        self._set_nav_curr_pose()
 
         aligned_yaw = math.radians(self.curr_ang_deg_on_map)
         remaining = math.atan2(math.sin(target_yaw-aligned_yaw),
                                math.cos(target_yaw-aligned_yaw))
-        if abs(remaining) > math.radians(tolerance_deg) + 1e-9:
-            raise RuntimeError("停靠朝向仍未對齊至 5° 內；中止後續直行。")
-        print(f"[停靠朝向對齊完成] 目前={self.curr_ang_deg_on_map:.2f}°，"
-              f"目標={math.degrees(target_yaw):.2f}°，"
-              f"剩餘誤差={math.degrees(remaining):+.2f}°", flush=True)
+        if self.last_near_alignment['status'] != 'unaligned':
+            if abs(remaining) > math.radians(tolerance_deg) + 1e-9:
+                note_alignment_failure("停靠朝向仍未對齊至 5° 內")
+            else:
+                self.last_near_alignment.update(status='aligned',
+                                                actual_yaw_deg=float(self.curr_ang_deg_on_map))
+                print(f"[停靠朝向對齊完成] 目前={self.curr_ang_deg_on_map:.2f}°，"
+                      f"目標={math.degrees(target_yaw):.2f}°，"
+                      f"剩餘誤差={math.degrees(remaining):+.2f}°", flush=True)
 
-        # 第三段：轉向完成後重新讀取 scan，計算車頭還能向前多少。
+        # 第三段：無論對齊是否完成，重新讀取目前車頭方向的 scan。
         distance = self.get_forward_approach_distance(
-            threshold_m=0.25,
+            threshold_m=0.15,
             front_offset_m=0.25,
             half_width_m=0.30,
         )
