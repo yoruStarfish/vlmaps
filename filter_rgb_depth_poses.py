@@ -4,9 +4,9 @@ from pathlib import Path
 
 def prepare_keyframe_data():
     # 路徑設定
-    src_rgb = Path("data/rgb")
-    src_depth = Path("data/depth")
-    poses_file = Path("data/poses_rtab.txt")
+    src_rgb = Path("dataset_visual_slam/rgb")
+    src_depth = Path("dataset_visual_slam/depth")
+    poses_file = Path("dataset_visual_slam/poses_rtab.txt")
     
     out_dir = Path("dataset")
     out_rgb = out_dir / "rgb"
@@ -37,7 +37,7 @@ def prepare_keyframe_data():
             shutil.copy(src_rgb / f"{node_id}.png", out_rgb / f"{node_id}.png")
             shutil.copy(src_depth / f"{node_id}.png", out_depth / f"{node_id}.png")
 
-    # 寫入新的 poses_quat.txt
+    # 寫入新的 poses.txt
     with open(out_dir / "poses.txt", 'w') as f:
         f.writelines(new_poses)
         

@@ -147,11 +147,14 @@ class VLMapBuilder:
             pix_feats = get_lseg_feat(
                 lseg_model, rgb, ["example"], lseg_transform, self.device, crop_size, base_size, norm_mean, norm_std
             )
-            pix_feats_intr = get_sim_cam_mat(pix_feats.shape[2], pix_feats.shape[3])
+            # pix_feats_intr = get_sim_cam_mat(pix_feats.shape[2], pix_feats.shape[3])
+            pix_feats_intr = calib_mat.copy()
+            pix_feats_intr[0, :] *= pix_feats.shape[3] / rgb.shape[1]
+            pix_feats_intr[1, :] *= pix_feats.shape[2] / rgb.shape[0]
 
             # backproject depth point cloud
             # pc = self._backproject_depth(depth, calib_mat, depth_sample_rate, min_depth=0.1, max_depth=6)
-            pc = self._backproject_depth(depth, calib_mat, depth_sample_rate, min_depth=0.5, max_depth=2)
+            pc = self._backproject_depth(depth, calib_mat, depth_sample_rate, min_depth=0.5, max_depth=3)
             # 找到第 155 行附近
             # print(f"DEBUG: 原始點雲局部Z軸範圍: {pc[2].min():.2f} ~ {pc[2].max():.2f}")
 

@@ -56,9 +56,15 @@ class Map:
         Setup the transformation from the standard mobile base coordinate
         (x forward, y left, z up) to base frame"""
         self.base2cam_tf = np.eye(4)
-        self.base2cam_tf[0, 3] = 0.25
+        # New datasets can specify the complete camera translation in meters.
+        # Preserve the historical offset for configs without this optional field.
+        translation = np.asarray(self.map_config.pose_info.get(
+            "base2cam_translation", [0.25, 0.0, self.map_config.pose_info.camera_height]
+        ), dtype=float)
+        if translation.shape != (3,) or not np.all(np.isfinite(translation)):
+            raise ValueError("pose_info.base2cam_translation must contain three finite values")
+        self.base2cam_tf[:3, 3] = translation
         self.base2cam_tf[:3, :3] = np.array([self.map_config.pose_info.base2cam_rot]).reshape((3, 3))
-        self.base2cam_tf[2, 3] = self.map_config.pose_info.camera_height
         # transform the base coordinate such that x is forward, y is leftward, z is upward
         self.base_transform = np.eye(4)
         self.base_transform[0, :3] = self.map_config.pose_info.base_forward_axis

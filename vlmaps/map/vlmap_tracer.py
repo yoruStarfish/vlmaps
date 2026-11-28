@@ -292,12 +292,15 @@ class VLMapTracer(Map):
     
 if __name__ == "__main__":
     # Example usage
-    map_config = OmegaConf.load("/workspace/vlmapsSrc/config/map_config/vlmaps_tracer.yaml")
+    # map_config = OmegaConf.load("/workspace/vlmapsSrc/config/map_config/vlmaps_tracer.yaml")
+    map_config = OmegaConf.load(
+        "/workspace/vlmapsSrc/config/map_config/vlmap_tracer_visual.yaml"
+    )
     data_dir = os.path.join(base_dir, "dataset")
     vlmap_tracer = VLMapTracer(map_config, data_dir)
     
     # 1. 建圖階段 (有 .h5df 後即可註解掉，節省時間)
-    # vlmap_tracer.create_map(data_dir)
+    vlmap_tracer.create_map(data_dir)
     
     # 2. 載入地圖
     vlmap_tracer.load_map(data_dir)
@@ -310,19 +313,24 @@ if __name__ == "__main__":
         potential_obstacle_names=map_config.potential_obstacle_names,
         obstacle_names=map_config.obstacle_names
     )
-    cv2.imwrite("debug_obstacle_map_no_dilate.png", (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255))
+    cv2.imwrite("obstacle_map_visual_slam.png", (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255))
     
     # 4. 初始化 AI 模型與搜尋清單
     vlmap_tracer._init_clip()
     categories = [
         "chair",
         "table",
+        "plant"
         "wall",
-        "cardboard box",
         "sandwich",
         "paper cup",
         "kettle",
         "bottle",
+        "bowl",
+        "pail",
+        "rice cooker",
+        "microwave",
+        "fire extinguisher",
         "floor",
         "other"
     ]

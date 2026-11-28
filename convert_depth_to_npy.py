@@ -1,4 +1,3 @@
-import os
 import cv2
 import numpy as np
 from pathlib import Path
@@ -6,7 +5,7 @@ from tqdm import tqdm
 
 def convert_depth_png_to_npy():
     # 1. 設定路徑
-    base_dir = os.path.expanduser('~/vlmaps_ws/dataset')
+    base_dir = Path(__file__).resolve().parents[1] / 'dataset'
     depth_dir = Path(base_dir) / "depth"
 
     # 2. 尋找所有的 .png 深度圖
