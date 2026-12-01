@@ -55,6 +55,7 @@ from vlmaps.map.vlmap_builder import VLMapBuilder
 from vlmaps.map.vlmap_builder_cam import VLMapBuilderCam
 from vlmaps.utils.mapping_utils import load_3d_map
 from vlmaps.map.map import Map
+from vlmaps.map.object_layer import LayerBoxes
 from vlmaps.utils.index_utils import find_similar_category_id, get_segment_islands_pos, get_dynamic_obstacles_map_3d
 from vlmaps.utils.clip_utils import get_lseg_score
 
@@ -64,6 +65,7 @@ class VLMapTracer(Map):
         super().__init__(map_config, data_dir=data_dir)
         self.scores_mat = None
         self.categories = None
+        self.object_layer = None
 
     def create_map(self, data_dir: Union[Path, str]) -> None:
         print(f"Creating map for scene at: ", data_dir)
@@ -236,6 +238,13 @@ class VLMapTracer(Map):
         Get the contours, centers, and bbox list of a certain category
         on a full map
         """
+        # Multi-view detector objects take priority; LSeg answers everything else.
+        if self.object_layer is not None:
+            found = self.object_layer.get_pos(name)
+            if found is not None:
+                print(f"[物件層] {name}：{len(found[1])} 個", flush=True)
+                return found
+            print(f"[物件層] 沒有 {name}，改用 LSeg", flush=True)
         assert self.categories
         # cat_id = find_similar_category_id(name, self.categories)
         # labeled_map_cropped = self.scores_mat.copy()  # (N, C) N: number of voxels, C: number of categories
@@ -280,6 +289,11 @@ class VLMapTracer(Map):
 
         return contours, centers, bbox_list
     
+    def filter_small_objects(self, bbox_list, area_thres: int = 50):
+        if isinstance(bbox_list, LayerBoxes):
+            return list(range(len(bbox_list)))
+        return super().filter_small_objects(bbox_list, area_thres)
+
     def calculate_real_world_coordinates(self):
         """
         Convert grid indices to real-world coordinates in meters.

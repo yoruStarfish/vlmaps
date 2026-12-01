@@ -30,6 +30,7 @@ import cv2
 from sensor_msgs.msg import Image
 from nav_msgs.msg import Odometry
 from vlmaps.map.vlmap_tracer import VLMapTracer
+from vlmaps.map.object_layer import ObjectLayer
 
 
 class TracerLangRobot:
@@ -87,6 +88,18 @@ class TracerLangRobot:
             "floor",
             "other"
         ]
+        # Coordinates are only usable when the layer matches this map's poses.
+        self.map.object_layer = None
+        try:
+            self.map.object_layer = ObjectLayer.load(data_dir, self.map.gs, self.map.cs)
+        except (ValueError, KeyError, OSError) as exc:
+            print(f"[物件層] 未啟用：{exc}", flush=True)
+        if self.map.object_layer is not None:
+            # LSeg stays the fallback, so it must know the layer's class names too.
+            extra = [c for c in self.map.object_layer.classes if c not in categories]
+            categories[-1:-1] = extra
+            found = {n: len(v) for n, v in self.map.object_layer.instances.items()}
+            print(f"[物件層] 已啟用：{found}", flush=True)
         self.map.init_categories(categories)
         if data_dir not in self.vlmaps_data_save_dirs:
             self.vlmaps_data_save_dirs.append(data_dir)
@@ -1716,15 +1729,34 @@ class TracerLangRobot:
     def _get_relation_candidates(self, name, reference_name):
         from vlmaps.robot.relation_search import build_relation_candidates
 
-        categories = getattr(self.map, 'categories', None)
-        if not isinstance(categories, (list, tuple)):
-            raise RuntimeError("找不到原始語意類別，無法搜尋 near 候選；中止指令。")
-        candidates = build_relation_candidates(
-            self.map.grid_pos, self.map.scores_mat, list(categories),
-            self.map.weight, (name, reference_name), self.map.cs,
-            filter_candidates=False, infer_surfaces=False)
+        layer = getattr(self.map, 'object_layer', None)
+        candidates = {}
+        for item in (name, reference_name):
+            found = layer.find(item) if layer is not None else []
+            if found:
+                candidates[item] = [self._layer_candidate(i, o) for i, o in enumerate(found)]
+        remaining = tuple(n for n in (name, reference_name) if n not in candidates)
+        if remaining:
+            categories = getattr(self.map, 'categories', None)
+            if not isinstance(categories, (list, tuple)):
+                raise RuntimeError("找不到原始語意類別，無法搜尋 near 候選；中止指令。")
+            candidates.update(build_relation_candidates(
+                self.map.grid_pos, self.map.scores_mat, list(categories),
+                self.map.weight, remaining, self.map.cs,
+                filter_candidates=False, infer_surfaces=False))
         self._relation_candidates = candidates
         return candidates
+
+    def _layer_candidate(self, index, item):
+        from shapely.geometry import Polygon
+        from vlmaps.robot.relation_search import RelationCandidate
+
+        span = (np.ptp(item['core'], axis=0) + 1) * self.map.cs
+        # For layer objects the support count is the number of observing views.
+        return RelationCandidate(
+            index, Polygon(item['contour']), int(item['views']), len(item['core']),
+            (float(span[0]), float(span[1]), self.map.cs), (item['z'], item['z']),
+            0.0, 1.0, True, '')
 
     def move_to_object_near(self, name: str, reference_name: str,
                             near_distance_m: float = None,

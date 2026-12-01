@@ -37,7 +37,22 @@ customize_obstacle_map: False
 potential_obstacle_names:
   - "table"
   - "wall"
+  - "cardboard box"
+  - "chair"
 obstacle_names:
   - "table"
   - "wall"
+  - "cardboard box"
+  - "chair"
 categories: "mp3d" # "mp3d", "ai2thor"
+
+# 物件層（DINO + SAM）的過濾條件。只改這裡再重跑建圖，會沿用偵測快取。
+# 例外：box_threshold 會讓模型重新偵測。
+object_layer:
+  box_threshold: 0.25   # DINO 偵測分數下限
+  merge_radius: 0.5     # 公尺；同類偵測在此距離內視為同一個物件
+  min_views: 5          # 至少在幾張影像看到
+  min_score: 0.35       # 最好的 5 個視角平均分數下限
+  min_spread: 0.3       # 公尺；拍到它的相機位置至少要有這麼大的變化
+  conflict_radius: 0.3  # 公尺；同一位置只留證據最多的類別
+  max_instances: {bowl: 1}  # 已知數量時限制，例如 {bowl: 1, microwave: 1}
