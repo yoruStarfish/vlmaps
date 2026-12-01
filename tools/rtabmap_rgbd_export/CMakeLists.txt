@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(rtabmap_rgbd_export LANGUAGES C CXX)
+find_package(RTABMap REQUIRED COMPONENTS core)
+add_executable(rtabmap_rgbd_export main.cpp)
+target_compile_features(rtabmap_rgbd_export PRIVATE cxx_std_14)
+target_link_libraries(rtabmap_rgbd_export PRIVATE rtabmap::core)

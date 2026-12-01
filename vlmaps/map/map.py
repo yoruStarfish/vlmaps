@@ -31,6 +31,8 @@ class Map:
 
         self.obstacles_map = None
         self.obstacles_cropped = None
+        self.obstacle_states = None
+        self.obstacle_states_cropped = None
 
         self._setup_transforms()
         if data_dir:
@@ -39,8 +41,10 @@ class Map:
 
     def _setup_paths(self, data_dir: Union[Path, str]) -> None:
         self.data_dir = Path(data_dir)
-        self.rgb_dir = self.data_dir / "rgb"
-        self.depth_dir = self.data_dir / "depth"
+        from vlmaps.utils.pose_snapshot import snapshot_image_root
+        image_root = snapshot_image_root(self.data_dir)
+        self.rgb_dir = image_root / "rgb"
+        self.depth_dir = image_root / "depth"
         self.semantic_dir = self.data_dir / "semantic"
         self.pose_path = self.data_dir / "poses.txt"
         try:
@@ -93,6 +97,12 @@ class Map:
         Return:
             obstacles_map (np.ndarray): (gs, gs) 1 is free, 0 is occupied
         """
+        if self.uses_geometry_obstacles():
+            return self.generate_geometry_obstacle_map()
+        self.obstacle_states = self.obstacle_states_cropped = None
+        from vlmaps.utils.pose_snapshot import validate_map_snapshot
+        if self.map_config.get('pose_validation',{}).get('require_snapshot',False):
+            validate_map_snapshot(self.data_dir,self.data_dir/'vlmap/vlmaps.h5df',require=True,cfg=self.map_config)
         assert self.occupied_ids is not None, "map not loaded"
         heights = np.arange(0, self.occupied_ids.shape[-1]) * self.cs
         height_mask = np.logical_and(heights > h_min, heights < h_max)
@@ -108,6 +118,72 @@ class Map:
         self.cmax = np.max(y_indices)
         self.obstacles_cropped = obstacle_map[self.rmin : self.rmax + 1, self.cmin : self.cmax + 1]
         return self.obstacles_cropped
+
+    def apply_depth_occupancy(self, free_mask):
+        """Optional evidence veto, called after existing semantic/smoothing work."""
+        if self.uses_geometry_obstacles():
+            if self.obstacle_states_cropped is None:
+                self.generate_geometry_obstacle_map()
+            return self.obstacles_cropped.copy()
+        settings=self.map_config.get('depth_occupancy',{})
+        if not settings.get('enabled',False):
+            return free_mask
+        from vlmaps.utils.depth_occupancy import build_depth_occupancy,apply_cached_veto
+        from vlmaps.utils.pose_snapshot import validate_map_snapshot
+        import yaml
+        cfg=OmegaConf.to_container(self.map_config,resolve=True)
+        validate_map_snapshot(self.data_dir,self.data_dir/'vlmap/vlmaps.h5df',
+            require=cfg.get('pose_validation',{}).get('require_snapshot',False),cfg=cfg)
+        repo=Path(__file__).resolve().parents[2]
+        options_path=Path(settings.get('options_file','config/depth_occupancy.yaml'))
+        if not options_path.is_absolute(): options_path=repo/options_path
+        options=yaml.safe_load(options_path.read_text())
+        cache=build_depth_occupancy(self.data_dir,cfg,options,self.data_dir/'vlmap/depth_occupancy')
+        return apply_cached_veto(free_mask,cache,cfg,options,(self.rmin,self.cmin),self.data_dir)
+
+    def uses_geometry_obstacles(self):
+        settings=self.map_config.get('depth_occupancy',{})
+        mode=settings.get('mode','veto')
+        if mode not in ('geometry','veto'):
+            raise ValueError('depth_occupancy.mode must be geometry or veto')
+        return bool(settings.get('enabled',False) and mode=='geometry')
+
+    def generate_geometry_obstacle_map(self):
+        """Use calibrated depth occupancy as the complete obstacle source.
+
+        H5 height limits/semantic classes/smoothing do not define this layer.
+        Legacy Boolean consumers see only known free cells as traversable.
+        """
+        from vlmaps.utils.depth_occupancy import build_depth_occupancy
+        from vlmaps.utils.geometry_layer import load_geometry,project_geometry
+        from vlmaps.utils.pose_snapshot import validate_map_snapshot
+        import yaml
+        cfg=OmegaConf.to_container(self.map_config,resolve=True)
+        validate_map_snapshot(self.data_dir,self.data_dir/'vlmap/vlmaps.h5df',
+            require=cfg.get('pose_validation',{}).get('require_snapshot',False),cfg=cfg)
+        settings=cfg['depth_occupancy']
+        options_path=Path(settings.get('options_file','config/depth_occupancy.yaml'))
+        if not options_path.is_absolute(): options_path=Path(__file__).resolve().parents[2]/options_path
+        options=yaml.safe_load(options_path.read_text())
+        cache=build_depth_occupancy(self.data_dir,cfg,options,self.data_dir/'vlmap/depth_occupancy')
+        self._native_geometry,self._native_geometry_meta=load_geometry(cache,self.data_dir,cfg,options)
+        self.obstacle_states,crop=project_geometry(self._native_geometry,self._native_geometry_meta,int(self.gs),float(self.cs))
+        self.rmin,self.rmax,self.cmin,self.cmax=crop
+        self.obstacle_states_cropped=self.obstacle_states[self.rmin:self.rmax+1,self.cmin:self.cmax+1]
+        self.obstacles_map=self.obstacle_states==0
+        self.obstacles_cropped=self.obstacle_states_cropped==0
+        self.obstacles_new_cropped=self.obstacles_cropped.copy()
+        return self.obstacles_map
+
+    def save_geometry_obstacle_map(self,output=None):
+        from vlmaps.utils.geometry_layer import write_geometry_outputs
+        if not self.uses_geometry_obstacles(): raise ValueError('Geometry output requires geometry mode')
+        if self.obstacle_states_cropped is None: self.generate_geometry_obstacle_map()
+        poses=np.loadtxt(self.data_dir/'poses.txt',ndmin=2)
+        return write_geometry_outputs(self.data_dir if output is None else output,
+            self._native_geometry,self._native_geometry_meta,self.obstacle_states_cropped,
+            dict(rmin=int(self.rmin),rmax=int(self.rmax),cmin=int(self.cmin),cmax=int(self.cmax),
+                 grid_size=int(self.gs),cell_size=float(self.cs)),poses[0])
 
     def generate_rgb_topdown_map(self) -> np.ndarray:
         assert self.grid_rgb is not None, "map not loaded"

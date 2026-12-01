@@ -60,6 +60,10 @@ class VLMapBuilder:
         """
         build the 3D map centering at the first base frame
         """
+        # Refuse mixed image/pose exports or a graph that changed since export.
+        from vlmaps.utils.pose_snapshot import validate_pose_snapshot
+        validate_pose_snapshot(self.data_dir,
+            require=self.map_config.get('pose_validation', {}).get('require_snapshot', False))
         # access config info
         camera_height = self.map_config.pose_info.camera_height
         cs = self.map_config.cell_size
@@ -119,6 +123,8 @@ class VLMapBuilder:
 
         pbar = tqdm(zip(self.rgb_paths, self.depth_paths, self.base_poses), total=len(self.rgb_paths))
         for frame_i, (rgb_path, depth_path, base_posevec) in enumerate(pbar):
+            if frame_i in mapped_iter_set:
+                continue
             # load data
             if self.rot_type == "quat":
                 habitat_base_pose = cvt_pose_vec2tf(base_posevec)
@@ -154,7 +160,9 @@ class VLMapBuilder:
 
             # backproject depth point cloud
             # pc = self._backproject_depth(depth, calib_mat, depth_sample_rate, min_depth=0.1, max_depth=6)
-            pc = self._backproject_depth(depth, calib_mat, depth_sample_rate, min_depth=0.5, max_depth=3)
+            pc = self._backproject_depth(depth, calib_mat, depth_sample_rate,
+                min_depth=float(self.map_config.get('min_depth',0.5)),
+                max_depth=float(self.map_config.get('max_depth',3.0)))
             # 找到第 155 行附近
             # print(f"DEBUG: 原始點雲局部Z軸範圍: {pc[2].min():.2f} ~ {pc[2].max():.2f}")
 
@@ -327,6 +335,9 @@ class VLMapBuilder:
 
         # check if there is already saved map
         if os.path.exists(map_path):
+            from vlmaps.utils.pose_snapshot import validate_map_snapshot
+            validate_map_snapshot(self.data_dir,map_path,
+                require=self.map_config.get('pose_validation',{}).get('require_snapshot',False),cfg=self.map_config)
             (
                 mapped_iter_list,
                 grid_feat,
@@ -514,3 +525,5 @@ class VLMapBuilder:
         weight = weight[:max_id]
         grid_rgb = grid_rgb[:max_id]
         save_3d_map(self.map_save_path, grid_feat, grid_pos, weight, occupied_ids, list(mapped_iter_set), grid_rgb)
+        from vlmaps.utils.pose_snapshot import stamp_map_snapshot
+        stamp_map_snapshot(self.data_dir,self.map_save_path,cfg=self.map_config)

@@ -15,7 +15,10 @@ import open3d as o3d
 
 # --- 加入以下三行來修復 timm 與 numpy 的 allow_pickle 衝突 ---
 np_load_old = np.load
-np.load = lambda *a, **k: np_load_old(*a, allow_pickle=True, **k)
+def _load_numpy_compat(*args, **kwargs):
+    kwargs.setdefault('allow_pickle', True)
+    return np_load_old(*args, **kwargs)
+np.load = _load_numpy_compat
 # ---------------------------------------------------------
 
 from omegaconf import DictConfig, OmegaConf
@@ -195,6 +198,9 @@ class VLMapTracer(Map):
         obstacle_names: List[str],
         vis: bool = False,
     ):
+        if self.uses_geometry_obstacles():
+            self.obstacles_new_cropped=self.apply_depth_occupancy(None)
+            return
         if self.obstacles_cropped is None and self.obstacles_map is None:
             self.generate_obstacle_map(h_min=0.35, h_max=1.5)
         if not hasattr(self, "clip_model"):
@@ -219,6 +225,7 @@ class VLMapTracer(Map):
             self.map_config.gaussian_sigma,
         )
         self.obstacles_new_cropped = self.obstacles_new_cropped == 0
+        self.obstacles_new_cropped = self.apply_depth_occupancy(self.obstacles_new_cropped)
 
         obs_indices = np.argwhere(self.obstacles_new_cropped == 0) # 0 means occupied, 1 means free
       
@@ -296,7 +303,9 @@ if __name__ == "__main__":
     map_config = OmegaConf.load(
         "/workspace/vlmapsSrc/config/map_config/vlmap_tracer_visual.yaml"
     )
-    data_dir = os.path.join(base_dir, "dataset")
+    data_dir = Path(map_config.get('data_dir', 'dataset'))
+    if not data_dir.is_absolute():
+        data_dir = Path(base_dir) / data_dir
     vlmap_tracer = VLMapTracer(map_config, data_dir)
     
     # 1. 建圖階段 (有 .h5df 後即可註解掉，節省時間)
@@ -313,7 +322,10 @@ if __name__ == "__main__":
         potential_obstacle_names=map_config.potential_obstacle_names,
         obstacle_names=map_config.obstacle_names
     )
-    cv2.imwrite("obstacle_map_visual_slam.png", (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255))
+    if vlmap_tracer.uses_geometry_obstacles():
+        vlmap_tracer.save_geometry_obstacle_map(data_dir)
+    else:
+        cv2.imwrite("obstacle_map_visual_slam.png", (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255))
     
     # 4. 初始化 AI 模型與搜尋清單
     vlmap_tracer._init_clip()
@@ -327,7 +339,7 @@ if __name__ == "__main__":
         "kettle",
         "bottle",
         "bowl",
-        "pail",
+        "bucket",
         "rice cooker",
         "microwave",
         "fire extinguisher",
@@ -362,7 +374,11 @@ if __name__ == "__main__":
 
     # 3. 製作像素級語意分割疊加圖 (Segmentation Overlay)
     # 準備底圖：把黑白的障礙物地圖轉成彩色 3 通道
-    obs_map_img = (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255)
+    if vlmap_tracer.uses_geometry_obstacles():
+        from vlmaps.utils.geometry_layer import occupancy_image
+        obs_map_img = occupancy_image(vlmap_tracer.obstacle_states_cropped)
+    else:
+        obs_map_img = (vlmap_tracer.obstacles_new_cropped.astype(np.uint8) * 255)
     vis_img = cv2.cvtColor(obs_map_img, cv2.COLOR_GRAY2BGR)
     
     # 複製一張用來做半透明疊加的圖層

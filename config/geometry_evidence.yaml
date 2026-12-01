@@ -1,0 +1,18 @@
+# Offline candidate generation only. Existing maps and semantic features are retained.
+pixel_stride: 8
+min_depth: 0.5
+max_depth: 3.0
+# Reject invalid/implausibly distant readings; valid distant surfaces can clear rays.
+max_valid_depth: 6.0
+surface_margin: 0.15
+hit_margin_cells: 1
+hit_probability: 0.7
+miss_probability: 0.4
+min_free_frames: 8
+clear_probability: 0.3
+min_height: 0.35
+max_height: 1.5
+fragment_min_cells: 60
+# Only delete coherent patches; do not turn solid objects into pinhole patterns.
+clear_patch_min_cells: 25
+clear_patch_opening: 1

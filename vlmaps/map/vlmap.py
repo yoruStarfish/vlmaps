@@ -172,6 +172,9 @@ class VLMap(Map):
         obstacle_names: List[str],
         vis: bool = False,
     ):
+        if self.uses_geometry_obstacles():
+            self.obstacles_new_cropped=self.apply_depth_occupancy(None)
+            return
         if self.obstacles_cropped is None and self.obstacles_map is None:
             self.generate_obstacle_map()
         if not hasattr(self, "clip_model"):
@@ -196,6 +199,7 @@ class VLMap(Map):
             self.map_config.gaussian_sigma,
         )
         self.obstacles_new_cropped = self.obstacles_new_cropped == 0
+        self.obstacles_new_cropped = self.apply_depth_occupancy(self.obstacles_new_cropped)
 
     # def load_categories(self, categories: List[str] = None):
     #     if categories is None:

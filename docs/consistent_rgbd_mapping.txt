@@ -1,0 +1,103 @@
+VLMaps H5 建圖與語意分割
+
+日常建圖入口維持同一支：vlmapsSrc/application/build_consistent_vlmap.py
+日常只改最上方 SESSION_DIR，或用 --session 指定本次收集資料夾。
+目前預設：/workspace/dataset_visual_slam/20261201_110157
+
+每次收集一個資料夾：
+20261201_110157/
+  rtabmap.db           本次資料庫（首次匯入舊路徑時以連結保留原檔）
+  rgb/                 自動匯出的最終 keyframe RGB，檔名是節點 ID
+  depth/               自動匯出的 keyframe 深度 NPY，float32 公尺，無效點 NaN
+  rgbd_source.json      自動記錄資料庫與影像來源，防止混用
+  results/
+    poses.txt          從同一份 .db 讀取的最終優化姿態
+    poses_source.json  姿態與影像的一致性紀錄
+    vlmap/             語意 H5、幾何中間結果
+    obstacle_map.png   障礙物地圖
+    segmentation/      執行分割工具後的語意圖
+
+RGB、depth 只放在收集資料夾，不會在 results/ 複製或建立另一組同名連結。
+先正常停止 SLAM 並儲存最終優化圖，再執行此入口。
+收集入口：ros2 launch tracer_ros2 mapping_rgbd_wheel.launch.py
+預設每次覆蓋 ~/.ros/rtabmap.db（root 為 /root/.ros/rtabmap.db），不載入舊地圖。
+收集完成並正常停止後，自行將該檔移至本次新資料夾，命名為 rtabmap.db，
+再執行離線建圖；再次啟動 SLAM 前，先移出要保留的資料庫。
+程式唯讀開啟 .db，按最終圖的節點 ID 自動匯出 RGB-D 及姿態。
+不必再跑 filter_rgb_depth_poses.py 或 convert_depth_to_npy.py，也不用手動提供 poses.txt。
+PGM 不參與此流程。影像解碼使用本機 RTAB-Map core，支援 RVL 深度；
+首次執行會編譯工具，需要 CMake 與 ROS RTAB-Map core 開發套件（本機已具備）。
+MAP_CONFIG 是相機標定與建圖參數，重新安裝相機或改解析度時應確認相符。
+
+修改設定後直接執行：
+conda activate vlmaps310
+python vlmapsSrc/application/build_consistent_vlmap.py
+
+另一輪收集：先建立新資料夾，把該輪資料庫放成 rtabmap.db，再指定 --session。
+python vlmapsSrc/application/build_consistent_vlmap.py --session /workspace/dataset_visual_slam/下一輪資料
+
+若 .db 已在其他路徑，首次匯入可用：
+python vlmapsSrc/application/build_consistent_vlmap.py --session 本次資料夾 --database 既有資料庫.db --prepare-only
+--prepare-only 只整理資料，不執行模型建圖。之後只需 --session 本次資料夾。
+資料庫、影像或標定變更時，使用新收集資料夾；已完成的同一份 H5 可重用。
+舊流程仍相容：--data NEW_DATA --database FINAL_DB --output-data NEW_OUTPUT。
+
+本次資料的語意分割圖，請明確指定相同輸出資料夾：
+python vlmapsSrc/vlmaps/map/generate_segmentation_map.py
+預設共用建圖入口的 SESSION_DIR，讀取其中 results/，不讀 YAML 的舊 data_dir。
+其他收集資料夾使用 --session 本次資料夾；舊地圖仍可用 --data dataset_optimized。
+
+目前預設 depth_occupancy.mode: veto，已退回幾何接管前的流程：
+- RGB-D 反投影 local point cloud，依相同最終姿態融合 LSeg 特徵，保存 VLMaps H5。
+- 障礙物從 H5 occupied_ids 的高度投影與原有語意／平滑流程產生。
+- 原有深度 evidence veto 只清除有充分空閒證據的位置，不接管 H5 障礙輪廓，不新增障礙。
+- 未以 RTAB-Map PGM 決定障礙物形狀，PGM 僅可用於離線比較。
+- 原有校正、姿態快照、一致性檢查與雜訊改善保留。
+
+建圖輸出：
+obstacle_map.png              H5 來源的二值障礙物圖；黑 0=障礙，白 255=原介面的可通行遮罩。
+obstacle_crop.json            VLMap 裁切範圍、cell_size、grid_size；row=-x、col=-y。
+obstacle_map_pose_only.png    深度 evidence veto 前的比較圖。
+vlmap/vlmaps.h5df             三維語意特徵、位置、顏色與查詢資料。
+二值圖沒有三態觀測語意，不可把白色自行解釋為深度已觀測空閒。
+之前 geometry 模式的三態檔與原生 PGM/YAML 已移至 vlmap/previous_geometry_source/，不代表目前輸出。
+
+產生語意分割圖（不重建 H5、不產生或改寫障礙物圖）：
+python vlmapsSrc/vlmaps/map/generate_segmentation_map.py
+預設讀取 SESSION_DIR/results/，輸出到該資料夾的 segmentation/：
+segmentation_map.png          H5 語意投影的 RGB 總覽。
+segmentation_map_legend.png   附圖例的展示圖。
+segmentation_labels.npy       signed int16 類別 ID；-1=H5 無體素，-2=分數平手未分類。
+semantic_observed.npy         該 XY 是否有 H5 語意體素，非導航的已觀測／可通行狀態。
+semantic_masks.npz            每一類獨立遮罩、類別名稱、rmin/cmin 與 cell_size。
+class_masks/                 每一類的二值 PNG；白色表示至少有一個 H5 體素由此類別勝出。
+class_overlays/              每一類獨立彩色投影，避免總覽中的顏色遮蔽。
+segmentation_map.json         類別／顏色、語意裁切範圍、來源及各階段格數。
+
+語意顯示規則：
+- other 不顯示於展示圖、圖例、獨立 PNG 與預設終端摘要。
+  other、unobserved in H5、ambiguous label 統一白色背景；原始陣列仍保留分類／狀態。
+- 直接對 H5 特徵作與文字的比較；不讀取外部幾何占用來遮住物件。
+- 不套用障礙物高度上下限；完整 H5 的所有高度皆保留。
+- 語意裁切涵蓋全部 H5 XY，可比障礙物裁切稍大；用各自 rmin/cmin 換算，不可直接當作相同裁切。
+- 單一體素按模型勝出類別分類，分數完全平手則留未分類。
+- 各類遮罩保存所有勝出體素的 XY 投影，不互相覆蓋。
+- 總覽每格只能有一種顏色；物件層優先於 floor/wall/table/other 背景表面，再按高度及分數差選擇。
+- context_categories 只影響總覽的顯示順序，不影響分類結果或獨立類別遮罩。
+- 這是語言模型預測，不是已驗證的物件偵測；沒有候選的類別會保留空遮罩，不能手工補上。
+- 各類的 winning_voxels/projected_cells/overview_cells 可分辨沒辨識到與投影遮蔽。
+- query_vs_other 統計只用於診斷單類查詢，不拿來填補缺失類別或聲稱找到真實物件。
+類別保留 generate_segmentation_map.py 的 categories，也可用 --categories floor wall table ... 指定。
+終端預設只列出「類別：有（N 格）／未出現」。有表示獨立語意圖有模型候選，並不保證辨識正確。
+若總覽完全遮住此類，會註明「僅在獨立類別圖」。詳細統計保存在 segmentation_map.json；
+需要在終端顯示詳細 JSON 時，加上 --verbose。
+之前幾何遮罩版 segmentation 檔已保存於 segmentation/previous_geometry_gated/。
+
+資料一致性：
+先完成 RTAB-Map 優化並儲存，再匯出資料。相同影像 ID 不代表相同姿態版本。
+poses_source.json 記錄影像序列、最終優化圖指紋與姿態檔指紋；H5 記錄姿態與標定／幾何參數指紋。
+圖優化、姿態、影像或標定變更時，以新輸出資料夾重建；不可拿舊 H5 配新 poses.txt。
+
+比較用程式仍保留 geometry 實驗模式，但正式預設已恢復 veto；不要用 geometry 模式來代替 VLMaps 建圖。
+enabled: false 可比較沒有深度 veto 的 H5 語意障礙圖。
+使用深度 evidence 工具仍需 ROS RTAB-Map core、PCL/OpenCV 開發套件與 CMake。

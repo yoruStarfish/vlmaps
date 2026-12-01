@@ -1,0 +1,41 @@
+# General calibrated RGB-D geometry. No database, PGM, region, or semantic label
+# enters generation. Parameters are in meters and apply to every frame.
+grid_parameters:
+  Grid/Sensor: '1'
+  Grid/3D: 'false'
+  Grid/CellSize: '0.05'
+  Grid/DepthDecimation: '4'
+  Grid/RangeMin: '0.25'
+  Grid/RangeMax: '3.0'
+  Grid/MaxGroundHeight: '0.1'
+  Grid/MaxObstacleHeight: '1.5'
+  Grid/NormalsSegmentation: 'true'
+  Grid/NormalK: '20'
+  Grid/MaxGroundAngle: '45'
+  Grid/ClusterRadius: '0.1'
+  Grid/MinClusterSize: '10'
+  Grid/FlatObstacleDetected: 'true'
+  Grid/PreVoxelFiltering: 'true'
+  Grid/RayTracing: 'true'
+  GridGlobal/OccupancyThr: '0.5'
+  GridGlobal/ProbHit: '0.7'
+  GridGlobal/ProbMiss: '0.4'
+  GridGlobal/ProbClampingMin: '0.1192'
+  GridGlobal/ProbClampingMax: '0.971'
+# Apply only a conservative veto to the existing processed obstacle layer.
+# Occupied and unknown cells keep the original result. No obstacles are added.
+veto:
+  obstacle_margin_m: 0.10
+  min_clear_patch_cells: 25
+  opening_radius_cells: 1
+  min_fragment_cells: 60
+  # Apply the existing minimum-component policy again after carving. Do not
+  # invent thin connecting bridges just to preserve a component count.
+  fragment_policy: remove
+  # Refine stale edges only with repeated, strong free-space evidence. This
+  # keeps the ordinary margin for weak/unknown observations; it is not erosion.
+  boundary_refinement:
+    enabled: true
+    min_free_frames: 8
+    max_occupancy_probability: 0.20
+    registration_tolerance_cells: 1
