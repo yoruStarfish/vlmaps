@@ -18,3 +18,7 @@ rgb.mp4
 depth.mp4
 outputs
 *.egg-info
+
+# Tests are kept locally only
+tests/
+test_ollama.py
