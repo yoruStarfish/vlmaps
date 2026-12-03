@@ -152,7 +152,7 @@ def render_labels(labels, names, palette):
 
 
 def print_semantic_summary(stats, output, verbose=False):
-    print("分割圖已儲存："+str(output/"segmentation_map_legend.png"), flush=True)
+    print("分割圖已儲存："+str(output/"segmentation_map.png"), flush=True)
     print("總覽圖語意（有出現不代表辨識正確）：", flush=True)
     displayed_stats = [row for row in stats if row['name'] != 'other']
     width = max((len(row['name']) for row in displayed_stats), default=0)
@@ -192,63 +192,24 @@ def load_voxel_evidence(path, grid_pos, names, source_map):
     return keep, metadata
 
 
-def archive_geometry_renderer_outputs(output):
-    """Preserve the replaced renderer's files; do not leave stale state arrays."""
-    import shutil
-    descriptor = output/"segmentation_map.json"
-    if not descriptor.exists():
-        return
-    old = json.loads(descriptor.read_text())
-    if old.get("geometry_source") != "raw_depth_geometry":
-        return
-    archive = output/"previous_geometry_gated"
-    suffix = 1
-    while archive.exists():
-        archive = output/("previous_geometry_gated_"+str(suffix))
-        suffix += 1
-    archive.mkdir()
-    for name in ["segmentation_map.json", "segmentation_map.png", "segmentation_map_legend.png",
-                 "segmentation_labels.npy", "segmentation_states.npy"]:
-        source = output/name
-        if source.exists():
-            shutil.move(str(source), str(archive/name))
-
-
-def save_outputs(output, labels, masks, observed, names, palette, metadata):
+def save_outputs(output, labels, masks, observed, names, palette):
+    """Write segmentation_map.png (with legend), class_masks/ and class_overlays/."""
     import cv2
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import matplotlib.patches as patches
     output.mkdir(parents=True, exist_ok=True)
-    # Remove obsolete managed PNGs when category IDs/vocabulary change.
-    previous = output/'segmentation_map.json'
-    if previous.exists():
-        old_categories = json.loads(previous.read_text()).get('categories', [])
-        current_files = {f'{i:02d}_'+re.sub(r'[^a-zA-Z0-9_-]+', '_', name).strip('_')+'.png'
-                         for i, name in enumerate(names)}
-        for entry in old_categories:
-            filename = f'{int(entry["id"]):02d}_'+re.sub(r'[^a-zA-Z0-9_-]+', '_', entry['name']).strip('_')+'.png'
-            if filename not in current_files:
-                for directory in ['class_masks', 'class_overlays']:
-                    (output/directory/filename).unlink(missing_ok=True)
-    archive_geometry_renderer_outputs(output)
-    canvas = render_labels(labels, names, palette)
-    if not cv2.imwrite(str(output/"segmentation_map.png"), cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)):
-        raise OSError("Could not write semantic preview")
-    np.save(output/"segmentation_labels.npy", labels, allow_pickle=False)
-    np.save(output/"semantic_observed.npy", observed, allow_pickle=False)
-    np.savez_compressed(output/"semantic_masks.npz", masks=masks, names=np.array(names),
-                        rmin=metadata['rmin'], cmin=metadata['cmin'], cell_size=metadata['cell_size'])
     for directory in ["class_masks", "class_overlays"]:
         (output/directory).mkdir(exist_ok=True)
+        # Class numbers shift when the vocabulary changes, so drop old images first.
+        for old in (output/directory).glob('[0-9][0-9]_*.png'):
+            old.unlink()
     for i, name in enumerate(names):
+        if name == 'other':
+            continue
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_") or "class"
         slug = f"{i:02d}_{slug}.png"
-        if name == 'other':
-            for directory in ['class_masks', 'class_overlays']:
-                (output/directory/slug).unlink(missing_ok=True)
-            continue
         overlay = np.full((*observed.shape, 3), 255, np.uint8)
         overlay[masks[i]] = palette[name]
         if (not cv2.imwrite(str(output/"class_masks"/slug), masks[i].astype(np.uint8)*255)
@@ -256,50 +217,12 @@ def save_outputs(output, labels, masks, observed, names, palette, metadata):
             raise OSError("Could not write class mask: "+name)
     handles = [patches.Patch(color=np.array(palette[name])/255, label=name) for name in names if name != 'other']
     fig, ax = plt.subplots(figsize=(10, 10), dpi=160)
-    ax.imshow(canvas, interpolation="nearest")
+    ax.imshow(render_labels(labels, names, palette), interpolation="nearest")
     ax.set_title("VLMaps H5 semantic projection")
     ax.axis("off")
     ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.02, .5))
-    fig.savefig(output/"segmentation_map_legend.png", bbox_inches="tight", facecolor="white")
+    fig.savefig(output/"segmentation_map.png", bbox_inches="tight", facecolor="white")
     plt.close(fig)
-    # Additional object view: classification remains unchanged.
-    no_other = canvas.copy()
-    if 'other' in names:
-        no_other[labels == names.index('other')] = 255
-    cv2.imwrite(str(output/'segmentation_map_no_other.png'), cv2.cvtColor(no_other, cv2.COLOR_RGB2BGR))
-    objects = np.full_like(canvas, 255)
-    contexts = metadata.get('context_categories', CONTEXT_CATEGORIES)
-    fig, ax = plt.subplots(figsize=(10, 10), dpi=160)
-    annotations = []
-    for i, name in enumerate(names):
-        if name in contexts:
-            continue
-        objects[labels == i] = palette[name]
-        count, components, stats, centers = cv2.connectedComponentsWithStats(masks[i].astype(np.uint8), 8)
-        for component in sorted(range(1, count), key=lambda c: -stats[c, cv2.CC_STAT_AREA])[:3]:
-            annotations.append((centers[component], f'{name} ({stats[component, cv2.CC_STAT_AREA]} cells)', palette[name]))
-    ax.imshow(objects, interpolation='nearest')
-    # Light semantic context outlines aid orientation without loading navigation geometry.
-    for context in ('wall', 'table'):
-        if context in names and masks[names.index(context)].any():
-            ax.contour(masks[names.index(context)], levels=[.5], colors=['#cccccc'], linewidths=.4)
-    for j, (center, text, color) in enumerate(annotations):
-        ax.annotate(text, xy=center, xytext=(8 if j % 2 else -8, 8+10*(j % 3)),
-                    textcoords='offset points', fontsize=7, ha='left' if j % 2 else 'right',
-                    bbox=dict(facecolor='white', alpha=.85, edgecolor='none', pad=1),
-                    arrowprops=dict(arrowstyle='-', color=np.array(color)/255, lw=.7))
-    ax.set_title('Object candidates; labels mark up to 3 regions per class (not instance counts)')
-    ax.axis('off')
-    fig.savefig(output/'segmentation_objects_annotated.png', bbox_inches='tight', facecolor='white')
-    plt.close(fig)
-    metadata.update(categories=[dict(id=i, name=name, rgb=palette[name]) for i, name in enumerate(names)],
-                    special_labels=dict(unobserved_in_h5=UNOBSERVED, ambiguous=AMBIGUOUS),
-                    shape=list(labels.shape), geometry_gating_applied=False, height_filter_applied=False,
-                    projection="winning 3D voxel masks; overview object layer then height then CLIP margin",
-                    hidden_display_labels=['other', 'unobserved in H5', 'ambiguous label'],
-                    display_background_rgb=[255,255,255],
-                    occupancy_modified=False)
-    (output/"segmentation_map.json").write_text(json.dumps(metadata, indent=2))
 
 
 def parse_args(argv=None):
@@ -357,9 +280,9 @@ def main():
     if len(pos) == 0:
         raise ValueError("H5 has no semantic voxels")
     crop = (int(pos[:,0].min()), int(pos[:,0].max()), int(pos[:,1].min()), int(pos[:,1].max()))
-    voxel_eligible, evidence_metadata = None, None
+    voxel_eligible = None
     if args.voxel_evidence:
-        voxel_eligible, evidence_metadata = load_voxel_evidence(args.voxel_evidence, pos, names, model.map_save_path)
+        voxel_eligible, _ = load_voxel_evidence(args.voxel_evidence, pos, names, model.map_save_path)
     labels, masks, observed, stats = project_semantics(scores, pos, crop, names, args.context_categories,
                                                       voxel_eligible=voxel_eligible)
     # Query-vs-other is diagnostic only. It never fills a missing segmentation
@@ -372,14 +295,7 @@ def main():
     validate_map_snapshot(data, model.map_save_path,
                           require=cfg.get("pose_validation", {}).get("require_snapshot", False), cfg=cfg)
     output = args.output
-    metadata = dict(data_dir=str(data), config=str(args.config.resolve()), semantic_source=str(model.map_save_path),
-                    source="vlmaps_h5", rmin=crop[0], rmax=crop[1], cmin=crop[2], cmax=crop[3],
-                    grid_size=int(model.gs), cell_size=float(model.cs), row_axis="negative_x", column_axis="negative_y",
-                    context_categories=args.context_categories, class_statistics=stats,
-                    semantic_evidence_applied=evidence_metadata is not None,
-                    semantic_evidence=evidence_metadata,
-                    note="Language predictions, not verified detections. No occupancy/traversability is inferred.")
-    save_outputs(output, labels, masks, observed, names, palette_for(names), metadata)
+    save_outputs(output, labels, masks, observed, names, palette_for(names))
     print_semantic_summary(stats, output, verbose=args.verbose)
 
 

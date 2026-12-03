@@ -117,13 +117,7 @@ def main():
         model.save_geometry_obstacle_map(output)
         print('Saved depth geometry and retained semantic H5: '+str(output/'obstacle_map.png'),flush=True)
         return
-    geometry_settings=cfg.get('depth_occupancy')
-    geometry_enabled=bool(geometry_settings and geometry_settings.get('enabled',False))
-    if geometry_settings is not None: geometry_settings.enabled=False
     model.customize_obstacle_map(cfg.potential_obstacle_names,cfg.obstacle_names)
-    cv2.imwrite(str(output/'obstacle_map_pose_only.png'),model.obstacles_new_cropped.astype(np.uint8)*255)
-    if geometry_settings is not None: geometry_settings.enabled=geometry_enabled
-    model.obstacles_new_cropped=model.apply_depth_occupancy(model.obstacles_new_cropped)
     destination=output/'obstacle_map.png'
     cv2.imwrite(str(destination),model.obstacles_new_cropped.astype(np.uint8)*255)
     crop=dict(rmin=int(model.rmin),cmin=int(model.cmin),

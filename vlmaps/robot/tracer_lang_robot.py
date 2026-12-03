@@ -1732,7 +1732,7 @@ class TracerLangRobot:
         layer = getattr(self.map, 'object_layer', None)
         candidates = {}
         for item in (name, reference_name):
-            found = layer.find(item) if layer is not None else []
+            found = layer.find(item) if isinstance(layer, ObjectLayer) else []
             if found:
                 candidates[item] = [self._layer_candidate(i, o) for i, o in enumerate(found)]
         remaining = tuple(n for n in (name, reference_name) if n not in candidates)

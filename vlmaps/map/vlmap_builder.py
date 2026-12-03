@@ -180,33 +180,6 @@ class VLMapBuilder:
             pc_global = pc_global[:, valid_mask]
             pc = pc[:, valid_mask]  # <-- 關鍵！讓 p_local 也能對齊
 
-            # 1. 儲存「完全未經任何矩陣污染」的最原始點雲
-            if frame_i == 0:
-                print("\n" + "="*50)
-                print("📸 正在生成完美帶色彩的單幀點雲...")
-                # 準備乾淨的深度與影像
-                clean_depth = np.nan_to_num(depth, nan=0.0)
-                h, w = clean_depth.shape
-                
-                rgb_o3d = o3d.geometry.Image(rgb)
-                depth_o3d = o3d.geometry.Image(clean_depth)
-                
-                # 融合 RGB 與 Depth
-                rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-                    rgb_o3d, depth_o3d, depth_scale=1.0, depth_trunc=4.0, convert_rgb_to_intensity=False
-                )
-                
-                # 建立相機矩陣並生成彩色點雲
-                intrinsic = o3d.camera.PinholeCameraIntrinsic(w, h, calib_mat[0, 0], calib_mat[1, 1], calib_mat[0, 2], calib_mat[1, 2])
-                colored_pcd = o3d.geometry.PointCloud.create_from_rgbd_image(rgbd, intrinsic)
-                
-                # 小貼心：Open3D 預設投影出來的 Y 軸是朝下的，為了方便觀看我們把它翻轉過來
-                colored_pcd.transform([[1, 0, 0, 0], [0, -1, 0, 0], [0, 0, -1, 0], [0, 0, 0, 1]])
-                
-                o3d.io.write_point_cloud("debug_0_ultimate_colored.pcd", colored_pcd)
-                print("✅ 成功！請開啟 debug_0_ultimate_colored.pcd 看看！")
-                print("="*50 + "\n")
-
             if frame_i == 1:
                 print("\n" + "🔥 正在檢查海膽元兇 🔥")
                 print("1. 你讀進來的第一筆軌跡資料 (Raw Pose):")
@@ -279,33 +252,6 @@ class VLMapBuilder:
         cv2.imwrite("debug_ultimate_color_map.png", color_map_bgr)
         print("✅ 高畫質彩色鳥瞰圖已生成：debug_ultimate_color_map.png")
 
-        # ▼▼▼ 請在這裡插入新的匯出 3D 彩色點雲程式碼 ▼▼▼
-        print("正在匯出 3D 彩色全局點雲 (Global Colored Point Cloud)...")
-        # 1. 取得真正有被探索到的有效網格 (只取 0 ~ max_id 的部分)
-        valid_grid_pos = grid_pos[:max_id]
-        valid_grid_rgb = grid_rgb[:max_id]
-
-        # 2. 將網格座標轉換回真實世界的物理座標 (公尺)
-        # 這裡的 cs 是你 config 中的 cell_size (例如 0.05)
-        X = valid_grid_pos[:, 1].astype(float) * cs
-        Y = valid_grid_pos[:, 0].astype(float) * cs
-        Z = valid_grid_pos[:, 2].astype(float) * cs
-        real_points = np.column_stack((X, Y, Z))
-
-        # 3. 處理顏色資訊：Open3D 要求 RGB 數值必須落在 0.0 ~ 1.0 之間
-        # 原始的 grid_rgb 是 0~255 的 uint8，所以我們除以 255.0
-        real_colors = valid_grid_rgb.astype(float) / 255.0
-
-        # 4. 建立 Open3D 點雲物件並塞入座標與顏色
-        global_color_pcd = o3d.geometry.PointCloud()
-        global_color_pcd.points = o3d.utility.Vector3dVector(real_points)
-        global_color_pcd.colors = o3d.utility.Vector3dVector(real_colors) # 這行是上色關鍵！
-
-        # 5. 將點雲輸出成 PCD 檔案
-        pcd_filename = "debug_full_global_colored_map.pcd"
-        o3d.io.write_point_cloud(pcd_filename, global_color_pcd)
-        print(f"✅ 3D 彩色全局點雲已匯出：{pcd_filename}")
-        # ▲▲▲ 插入結束 ▲▲▲
             
         self._save_3d_map(grid_feat, grid_pos, weight, grid_rgb, occupied_ids, mapped_iter_set, max_id)
 
