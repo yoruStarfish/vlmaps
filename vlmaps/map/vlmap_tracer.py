@@ -173,7 +173,13 @@ class VLMapTracer(Map):
 
     def index_map(self, language_desc: str, with_init_cat: bool = True):
         if with_init_cat and self.scores_mat is not None and self.categories is not None:
-            cat_id = find_similar_category_id(language_desc, self.categories)
+            # Navigation uses canonical English labels from the command validator.
+            # Never remap an unknown target via the legacy OpenAI fallback.
+            if language_desc not in self.categories:
+                raise ValueError(
+                    f"VLMap 尚未初始化物件類別 {language_desc!r}；"
+                    "請同步導航的類別清單並重新啟動 VLMap。未執行類別替換或雲端查詢。")
+            cat_id = self.categories.index(language_desc)
             scores_mat = self.scores_mat
         else:
             if with_init_cat:

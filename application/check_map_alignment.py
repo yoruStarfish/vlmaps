@@ -20,7 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=Path('vlmapsSrc/config/map_config/vlmaps_tracer.yaml'))
     parser.add_argument('--data', type=Path, default=Path('dataset'))
-    parser.add_argument('--maps', type=Path, nargs='+', default=[Path('debug_obstacle_map.yaml'), Path('dataset/rtabmap.yaml')])
+    parser.add_argument('--maps', type=Path, nargs='+', default=[Path('dataset_lidar_slam/original/debug_obstacle_map.yaml'), Path('dataset_lidar_slam/original/rtabmap.yaml')])
     parser.add_argument('--output', type=Path, default=Path('map_alignment_debug.png'))
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())

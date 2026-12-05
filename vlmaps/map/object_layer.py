@@ -162,7 +162,9 @@ def judge_tracks(tracks, min_views, min_score, min_spread, conflict_radius, max_
         elif t['top_score'] < min_score:
             t['rejected'] = 'low_score'
     kept = []
-    for t in sorted(tracks, key=lambda t: -t['evidence']):
+    # Rank by detection quality, not view count: generic labels (bowl, bucket)
+    # fire on many objects and would outvote the right class by sheer views.
+    for t in sorted(tracks, key=lambda t: -t['top_score']):
         if t['rejected']:
             continue
         # One physical place gets one class, and a limited class one instance.

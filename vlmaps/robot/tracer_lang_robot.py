@@ -69,7 +69,7 @@ class TracerLangRobot:
     def get_vlmaps_data_dirs(self):
         return self.vlmaps_data_save_dirs
 
-    def load_scene_map(self, data_dir: str, map_config: DictConfig):
+    def load_scene_map(self, data_dir: str, map_config: DictConfig, map_scale: float = 1.0):
         # self.map = Map(map_config, data_dir)
         self.map = VLMapTracer(map_config, data_dir)
         self.map.load_map(data_dir)
@@ -86,6 +86,13 @@ class TracerLangRobot:
             "kettle",
             "bottle",
             "floor",
+            "microwave",
+            "fire extinguisher",
+            "bucket",
+            "rice cooker",
+            "bowl",
+            "plant",
+            "telephone",
             "other"
         ]
         # Coordinates are only usable when the layer matches this map's poses.
@@ -101,6 +108,13 @@ class TracerLangRobot:
             found = {n: len(v) for n, v in self.map.object_layer.instances.items()}
             print(f"[物件層] 已啟用：{found}", flush=True)
         self.map.init_categories(categories)
+        # 地圖比實際大時，以起點為中心縮小：所有格點↔公尺換算都經過 cs。
+        # 須在物件層載入之後（它用原本的 cs 檢查格網），且 Nav2 要載入同倍率的 nav_map_scaled.yaml。
+        if not (math.isfinite(map_scale) and map_scale > 0):
+            raise ValueError(f"map_scale 必須是正數：{map_scale}")
+        if map_scale != 1.0:
+            self.map.cs /= map_scale
+            print(f"[地圖縮放] 縮小 {map_scale}：cell_size={self.map.cs:.5f} m", flush=True)
         if data_dir not in self.vlmaps_data_save_dirs:
             self.vlmaps_data_save_dirs.append(data_dir)
 
@@ -1488,18 +1502,30 @@ class TracerLangRobot:
     def _read_global_costmap(self):
         """Nav2 uint8 Costmap: 254 lethal, 255 unknown; not OccupancyGrid."""
         import math
-        msg = self.navigator.getGlobalCostmap()
-        if msg is None or msg.header.frame_id != "map":
-            raise RuntimeError("無法取得 map 座標系的 Nav2 global costmap。")
-        meta = msg.metadata
-        if meta.resolution <= 0 or meta.size_x <= 0 or meta.size_y <= 0:
-            raise RuntimeError("Nav2 costmap 尺寸或解析度無效。")
-        q = meta.origin.orientation
-        _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
-        if abs(yaw) > 1e-6:
-            raise RuntimeError("此版本僅支援未旋轉的 Nav2 costmap origin。")
-        costs = np.asarray(msg.data, dtype=np.uint8).reshape(meta.size_y, meta.size_x)
-        return costs, meta
+        import time
+        # A Nav2 "clear entirely" (planner recovery) leaves the global costmap
+        # all unknown until its next update (1 Hz). On 2026-12-05 the dock
+        # search read it right after arriving and rejected every spot.
+        # A rebuilt map always has lethal walls, so wait for them.
+        deadline = time.monotonic() + 3.0
+        while True:
+            msg = self.navigator.getGlobalCostmap()
+            if msg is None or msg.header.frame_id != "map":
+                raise RuntimeError("無法取得 map 座標系的 Nav2 global costmap。")
+            meta = msg.metadata
+            if meta.resolution <= 0 or meta.size_x <= 0 or meta.size_y <= 0:
+                raise RuntimeError("Nav2 costmap 尺寸或解析度無效。")
+            q = meta.origin.orientation
+            _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
+            if abs(yaw) > 1e-6:
+                raise RuntimeError("此版本僅支援未旋轉的 Nav2 costmap origin。")
+            costs = np.asarray(msg.data, dtype=np.uint8).reshape(meta.size_y, meta.size_x)
+            if np.any(costs == 254):
+                return costs, meta
+            if time.monotonic() > deadline:
+                raise RuntimeError("Nav2 global costmap 3 秒內仍未重建（沒有任何障礙物格）；中止指令。")
+            print("[costmap] global costmap 剛被清除、尚未重建，等待中...", flush=True)
+            time.sleep(0.3)
 
     def _costmap_goal_is_clear(self, pos, costs, meta, radius_m,
                                clearance_m, max_center_cost):
@@ -2019,6 +2045,9 @@ class TracerLangRobot:
                 pos, math.atan2(fy-y, fx-x), costs, meta, footprint, clearance_m)
             return None if clear else "footprint"
 
+        # Radius swept by the robot when it turns in place.
+        turn_radius_m = (float(np.max(np.hypot(*np.asarray(footprint, dtype=float).T)))
+                         if footprint is not None else robot_radius_m)
         candidates = []
         seen = set()
         rejected = dict(outside=0, inside=0, distance=0, costmap_outside=0,
@@ -2059,7 +2088,12 @@ class TracerLangRobot:
                 rejected[reason] += 1
                 continue
             score = np.linalg.norm(np.asarray(pos)-preferred)*self.map.cs
-            candidates.append((score, pos, nearest, measured))
+            # Prefer spots where the robot can turn in place on the map: the
+            # robot arrives at another heading and must rotate to face the
+            # object (2026-12-05: stuck 0.37 m from a table with a 0.354 m corner).
+            turnable = self._costmap_goal_is_clear(
+                pos, costs, meta, turn_radius_m, clearance_m, max_center_cost)
+            candidates.append((score, pos, nearest, measured, turnable))
         shape = "設定的車身輪廓" if footprint is not None else f"半徑 {robot_radius_m:.2f}m 圓形"
         diagnostics = (
             f"[停靠搜尋] 車身={shape}，額外間距={clearance_m:.2f}m，"
@@ -2069,25 +2103,30 @@ class TracerLangRobot:
             f"中心成本過高={rejected['center_cost']}，"
             f"車身輪廓碰撞/未知/越界={rejected['footprint']}，"
             f"圓形檢查拒絕={rejected['disk']}，"
-            f"合格={len(candidates)}，最多檢查路徑={max_path_checks}")
+            f"合格={len(candidates)}，"
+            f"可原地轉向={sum(item[4] for item in candidates)}"
+            f"（半徑 {turn_radius_m:.3f}m+{clearance_m:.2f}m）"
+            f"，最多檢查路徑={max_path_checks}")
         print(diagnostics, flush=True)
         if not candidates:
             return retry_farther(f"找不到 {name} 外 {safe_distance_m:.2f}±"
                                f"{distance_tolerance_m:.2f}m 的安全停靠點；"
                                "距離為車身中心至物件邊緣，請查看 [停靠搜尋] 統計；中止指令。")
-        candidates.sort(key=lambda item: item[0])
+        # Turnable spots first; if none can turn, keep the old order.
+        candidates.sort(key=lambda item: (not item[4], item[0]))
 
-        for rank, (score, pos, nearest, measured) in enumerate(candidates, start=1):
+        for rank, (score, pos, nearest, measured, turnable) in enumerate(candidates, start=1):
             wx, wy = self._grid_to_world(pos)
             print(
                 f"[候選 {rank:03d}] grid={pos}，"
                 f"map=({wx:.3f}, {wy:.3f})m，"
                 f"物件邊緣距離={measured:.3f}m，"
+                f"可原地轉向={'是' if turnable else '否'}，"
                 f"score={score:.3f}",
                 flush=True,
             )
         start = self.current_world_pose
-        for _, pos, face_pos, measured in candidates[:max_path_checks]:
+        for _, pos, face_pos, measured, _ in candidates[:max_path_checks]:
             goal = self._make_goal(pos, face_pos)
             path = self.navigator.getPath(
                 start, goal, planner_id="GridBased", use_start=True)
